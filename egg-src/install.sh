@@ -94,6 +94,10 @@ if ! ls lobby/plugins/ | grep -qiE '^advanced-?portals'; then
   fi
 fi
 
-@@PANEL_FILES@@
+# 管理プログラムは GitHub から取得する (起動のたびに update.js が最新版を確認する)
+for f in panel.js update.js main.js index.html app.js style.css; do
+  echo "ダウンロード: panel/$f"
+  get -o "panel/$f" "https://raw.githubusercontent.com/shishen575/egg-egg-egg/main/egg-src/panel/$f"
+done
 
 echo "インストール完了"

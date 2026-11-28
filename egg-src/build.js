@@ -1,17 +1,16 @@
-// install.sh と start.sh から Egg の JSON を作る: node egg-src/build.js
+// Egg の JSON を作る: node egg-src/build.js
 const fs = require('fs');
 const path = require('path');
-const read = (f) => fs.readFileSync(path.join(__dirname, f), 'utf8').replace(/\r\n/g, '\n');
 
-// 管理プログラムの各ファイルは gzip + base64 にして短く埋め込む
-const zlib = require('zlib');
-const files = ['panel.js', 'index.html', 'app.js', 'style.css'].map((f) => {
-  const data = zlib.gzipSync(read('panel/' + f), { level: 9 }).toString('base64').match(/.{1,76}/g).join('\n');
-  return `base64 -d <<'__EGG_FILE__' | gunzip > panel/${f}
-${data}
-__EGG_FILE__`;
-}).join('\n');
-const install = read('install.sh').replace('@@PANEL_FILES@@', () => files);
+// Egg には取得用の短いスクリプトだけを入れる。本体は GitHub の egg-src/install.sh
+const install = [
+  '#!/bin/bash',
+  'set -e',
+  'mkdir -p /mnt/server && cd /mnt/server',
+  'curl -fsSL --retry 5 --connect-timeout 20 -o .install.sh https://raw.githubusercontent.com/shishen575/egg-egg-egg/main/egg-src/install.sh',
+  'exec bash .install.sh',
+  '',
+].join('\n');
 
 const variable = (name, env, def, rules, description) => ({
   name, description, env_variable: env, default_value: def,
@@ -44,6 +43,8 @@ const egg = {
     variable('管理画面ユーザー名', 'PANEL_USER', 'admin', 'required|string|max:32', ''),
     variable('管理画面パスワード', 'PANEL_PASSWORD', '', 'nullable|string|min:12|max:128',
       '12文字以上。空なら管理画面は起動しない'),
+    variable('GitHubから自動更新', 'AUTO_UPDATE', 'true', 'required|string|in:true,false',
+      '起動のたびに管理プログラムを最新版にする'),
     variable('playit シークレットキー', 'PLAYIT_SECRET', '', 'nullable|string|alpha_num|max:128',
       'playit.gg で作ったエージェントのシークレットキー。他人に見せないこと'),
     variable('Paper バージョン', 'MC_VERSION', '26.3', 'required|string|max:20', '変更後は再インストール'),
