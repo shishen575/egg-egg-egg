@@ -48,6 +48,12 @@ Advanced Portals がロビーに自動で入ります。ゲーム内で一度だ
 戻る場合は `/server lobby` を使います。Java版・統合版とも実機で確認してください。
 
 ## playit のトンネル
+管理画面の「接続先」に公開アドレスが出ます。「足りないトンネルを作成」で Java版と NetherNet を作れます
+(playit のキーで作成が許可されない場合は、エラーが表示されるので手動で作成してください)。
+NetherNet の Geyser 設定 (Configuration help) は手動で貼り付けます。
+
+手動で作る場合:
+
 | 種類 | 転送先 |
 |---|---|
 | Minecraft Java | 127.0.0.1 : 25565 |

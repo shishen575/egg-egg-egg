@@ -25,6 +25,20 @@
   <p id="stale" class="warn" hidden>サーバーを削除しました。velocity を再起動すると一覧から消えます(全員が一度切断されます)。</p>
 
   <section>
+    <h2>接続先</h2>
+    <p class="note">参加者には下の公開アドレスを伝えます。全員ロビーに入ります。</p>
+    <div id="tunnels"></div>
+    <div class="bar">
+      <button type="button" id="netRefresh">更新</button>
+      <button type="button" id="createTunnels">足りないトンネルを作成</button>
+    </div>
+    <details>
+      <summary>内部アドレス (外からは接続できません)</summary>
+      <ul id="internal"></ul>
+    </details>
+  </section>
+
+  <section>
     <h2>サーバー</h2>
     <div id="servers"></div>
     <form id="add">

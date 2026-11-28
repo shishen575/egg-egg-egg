@@ -96,6 +96,42 @@ async function loadPlugins() {
   }) : [el('li', 'まだありません')]));
 }
 
+// ---------- 接続先 ----------
+// HTTP では navigator.clipboard が使えないので、入力欄を選択してコピーする
+function addressRow(t) {
+  const row = el('div', '', { className: 'row' });
+  const box = el('input', '', { value: t.address, readOnly: true, size: 36 });
+  box.onfocus = () => box.select();
+  row.append(
+    el('span', t.type),
+    box,
+    el('button', 'コピー', { type: 'button', onclick: () => { box.select(); say(document.execCommand('copy') ? 'コピーしました' : '選択した文字をコピーしてください'); } }),
+    el('span', t.local ? `転送先 ${t.local}` : '', { className: 'note' }),
+  );
+  if (t.warning) row.append(el('span', t.warning, { className: 'error' }));
+  return row;
+}
+
+async function loadNetwork() {
+  const n = await api('/api/network');
+  const rows = n.tunnels.map(addressRow);
+  rows.push(...n.pending.map((text) => el('p', `準備中 ${text}`)));
+  if (n.error) rows.push(el('p', n.error, { className: 'error' }));
+  else if (!rows.length) rows.push(el('p', 'トンネルがまだありません'));
+  $('tunnels').replaceChildren(...rows);
+  $('internal').replaceChildren(...n.internal.map((i) => el('li', `${i.name}: ${i.address}`)));
+}
+
+$('netRefresh').onclick = () => run('接続先を更新', loadNetwork);
+$('createTunnels').onclick = () => {
+  if (!confirm('playit のアカウントに、足りないトンネルを作成します。よろしいですか?')) return;
+  run('トンネルを作成', async () => {
+    const r = await api('/api/playit/create', {});
+    await loadNetwork();
+    return r.note;
+  });
+};
+
 // ---------- ファイル管理 ----------
 let cwd = '';
 let editing = null; // { server, path }
@@ -247,6 +283,7 @@ async function start() {
   await refresh();
   await loadPlugins();
   await loadFiles();
+  loadNetwork().catch((e) => say(e.message, true));
   clearInterval(timer);
   timer = setInterval(() => refresh().catch(() => {}), 3000);
 }

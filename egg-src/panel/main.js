@@ -341,6 +341,97 @@ async function installPlugin(name, id) {
   return { file: file.filename, needs: version.dependencies.filter((d) => d.dependency_type === 'required').length };
 }
 
+// ---------- playit の接続先と自動作成 ----------
+// API の形式は公式の playit-agent のソース (packages/api_client) に合わせている
+const PLAYIT_API = env.PLAYIT_API || 'https://api.playit.gg'; // 上書きはテスト用
+const WANTED = [
+  { type: 'minecraft-java', label: 'Java版', name: 'mc-java', port: () => VELOCITY_PORT },
+  { type: 'nethernet', label: '統合版 (NetherNet)', name: 'mc-bedrock', port: () => 19132 },
+];
+
+async function playitCall(route, body) {
+  if (!env.PLAYIT_SECRET) throw fail('PLAYIT_SECRET が設定されていません');
+  let res, text;
+  try {
+    res = await fetch(`${PLAYIT_API}${route}`, {
+      method: 'POST',
+      headers: { Authorization: `Agent-Key ${env.PLAYIT_SECRET.trim()}`, 'Content-Type': 'application/json', 'User-Agent': UA },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(20000),
+    });
+    text = await res.text();
+  } catch (e) {
+    throw fail(`playit に接続できません (${e.message})`, 502);
+  }
+  let reply;
+  try { reply = JSON.parse(text); } catch { throw fail(`playit の応答を読めません (${res.status}) ${text.slice(0, 120)}`, 502); }
+  if (reply.status === 'success') return reply.data;
+  throw fail(`playit が拒否しました: ${JSON.stringify(reply.data ?? reply).slice(0, 200)}`, 502);
+}
+
+async function network() {
+  const internal = [
+    { name: 'velocity (Java版の入口)', address: `127.0.0.1:${VELOCITY_PORT}` },
+    { name: 'Geyser (統合版の入口)', address: '127.0.0.1:19132' },
+    ...servers.map((s) => ({ name: s.name, address: `127.0.0.1:${s.port}` })),
+  ];
+  try {
+    const data = await playitCall('/v1/agents/rundata', {});
+    const tunnels = data.tunnels.map((t) => {
+      const conf = Object.fromEntries((t.agent_config?.fields || []).map((f) => [f.name, f.value]));
+      const want = WANTED.find((w) => w.type === t.tunnel_type);
+      const wrong = want && conf.local_port && Number(conf.local_port) !== want.port();
+      return {
+        name: t.name,
+        type: t.tunnel_type_display,
+        address: t.display_address,
+        local: conf.local_port ? `${conf.local_ip || '127.0.0.1'}:${conf.local_port}` : '',
+        warning: t.disabled_reason || (wrong ? `転送先のポートを ${want.port()} にしてください` : ''),
+      };
+    });
+    const pending = (data.pending || []).map((t) => `${t.name}: ${t.status_msg}`);
+    return { internal, tunnels, pending };
+  } catch (e) {
+    return { internal, tunnels: [], pending: [], error: e.message };
+  }
+}
+
+let creating = false;
+async function createTunnels() {
+  if (creating) throw fail('作成中です');
+  creating = true;
+  try {
+    const data = await playitCall('/v1/agents/rundata', {});
+    const have = new Set([...data.tunnels, ...(data.pending || [])].map((t) => t.tunnel_type));
+    const results = [];
+    for (const w of WANTED) {
+      if (have.has(w.type)) { results.push(`${w.label}: すでにあります`); continue; }
+      try {
+        await playitCall('/v1/tunnels/create', {
+          ports: { type: 'tunnel-type', details: w.type },
+          origin: {
+            type: 'agent',
+            data: {
+              agent_id: data.agent_id,
+              config: { fields: [{ name: 'local_ip', value: '127.0.0.1' }, { name: 'local_port', value: String(w.port()) }] },
+            },
+          },
+          enabled: true,
+          alloc: null,
+          name: w.name,
+          firewall_id: null,
+        });
+        results.push(`${w.label}: 作成しました`);
+      } catch (e) {
+        results.push(`${w.label}: 失敗 (${e.message})`);
+      }
+    }
+    return { note: results.join(' / ') };
+  } finally {
+    creating = false;
+  }
+}
+
 // ---------- Web ----------
 const sessions = new Map(); // token -> 期限
 const attempts = new Map(); // IP -> { count, until }
@@ -418,6 +509,7 @@ async function handle(req, res) {
         .map((s) => ({ name: s.name, memory: s.memory, gamemode: s.gamemode, status: proc(s.name).status })),
     });
   }
+  if (route === 'GET /api/network') return json(200, await network());
   if (route === 'GET /api/log') return json(200, { lines: known(q('server')) ? proc(q('server')).lines.slice(-200) : [] });
   if (route === 'GET /api/plugins') return json(200, { plugins: listPlugins(q('server')) });
   if (route === 'GET /api/search') return json(200, { hits: await searchPlugins(q('server'), q('q').slice(0, 80)) });
@@ -450,6 +542,7 @@ async function handle(req, res) {
   const body = await readJson(req);
   const name = String(body.server || '');
   switch (url.pathname) {
+    case '/api/playit/create': return json(200, await createTunnels());
     case '/api/start': start(name); break;
     case '/api/stop': await stop(name); break;
     case '/api/restart':
