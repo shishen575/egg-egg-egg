@@ -1,1 +1,65 @@
 # egg-egg-egg
+
+Minecraft Network Egg (Pterodactyl)
+
+1サーバーで Velocity + Paper x3 (ロビー / サバイバル / クリエイティブ) + Geyser + Floodgate + playit を動かします。
+
+> **開発中:** 実際の Pterodactyl パネルでの動作は未確認です。
+
+## 導入
+1. パネルの Admin → Nests → Import Egg で `egg-minecraft-network.json` を読み込む
+2. サーバーを作成する (メモリは 8〜10GB 目安、割り当ては 25565 など1つ)
+3. 変数 `EULA` を true にする (https://aka.ms/MinecraftEULA に同意する場合)
+4. playit でエージェントのシークレットキーを作り、`PLAYIT_SECRET` に入れる
+   (https://playit.gg/account/setup/wizard/new-account/docker/docker-name)
+5. 変数 `PANEL_PASSWORD` (12文字以上) を入れ、追加の割り当てに `PANEL_PORT` (初期値 8080) を登録する
+6. 起動する。初回は時間がかかる。`[egg] READY` が出れば起動完了
+
+## Web管理画面
+`http://割り当てIP:8080` を開いてログインします。起動・停止・再起動、サーバーの追加と削除、
+サーバーごとのプラグイン追加 (jar アップロード / Modrinth 検索)、ログ表示、コマンド送信ができます。
+
+- 通信は暗号化されない HTTP です。割り当てIPは自宅内 (LAN) か Tailscale のIPにし、ポート開放や playit で公開しないでください
+- プラグインを入れられる画面なので、乗っ取られるとコンテナ内で何でも実行されます
+- ファイル管理 (一覧・編集・アップロード・ダウンロード・名前変更・削除) は各サーバーのフォルダ内で使えます
+- 追加したサーバーは自動で起動し、Velocity に登録されます (切断なし)。参加者はまずロビーに入り、`/server 名前` で移動します
+- サーバーを削除した場合は velocity を再起動してください
+- 削除したサーバーのファイルは `trash/` に残ります
+- 起動中のメモリ割り当ての合計がパネルの上限を超える起動は拒否します
+
+## ロビーのポータル
+Advanced Portals がロビーに自動で入ります。ゲーム内で一度だけ作ってください。
+
+1. パネルのコンソールで `lobby op 自分の名前`、続けて `lobby gamemode creative 自分の名前`
+2. 枠を作り、中に水などを置く
+3. `/portal wand` で斧を取り、左クリックと右クリックで水を含む範囲の対角2点を選ぶ
+4. `/portal create name:survival bungee:survival triggerblock:WATER`
+5. クリエイティブへのポータルは `name:creative bungee:creative` にする
+6. 削除は `/portal remove 名前`
+
+戻る場合は `/server lobby` を使います。Java版・統合版とも実機で確認してください。
+
+## playit のトンネル
+| 種類 | 転送先 |
+|---|---|
+| Minecraft Java | 127.0.0.1 : サーバーの割り当てポート |
+| Minecraft Bedrock (NetherNet) | 127.0.0.1 : 19132 |
+
+NetherNet は「Configuration help」→ Geyser の内容を
+`velocity/plugins/Geyser-Velocity/config.yml` の `bedrock:` に貼って再起動する。
+同じファイルの `java:` の `auth-type` が `floodgate` か確認する。
+
+## コンソール
+- `survival op 名前` / `lobby ...` / `creative ...` : そのサーバーで実行
+- `all say こんにちは` : 裏の3サーバーすべてで実行
+- 指定なし : Velocity で実行
+- `end` または `stop` : 全体を停止
+- ゲーム内の移動: `/server survival` `/server creative` `/server lobby`
+
+## 注意
+- 裏の3サーバーは 127.0.0.1 のままにする (外に公開するとなりすましが可能になる)
+- ホワイトリストは初期状態では無効。公開前に各サーバーで有効にする
+- 編集する場合は `egg-src/` を直して `node egg-src/build.js`
+
+## うまくいかないとき
+インストールの結果は、パネルの Files にある `install.log` で確認できます。

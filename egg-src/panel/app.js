@@ -1,0 +1,253 @@
+'use strict';
+const $ = (id) => document.getElementById(id);
+const STATUS = { stopped: '停止中', starting: '起動中', running: '稼働中', stopping: '停止処理中' };
+let selected = 'lobby';
+let timer = null;
+
+// 表示する文字列はすべて textContent で入れる (HTML として解釈させない)
+function el(tag, text, props = {}) {
+  const e = document.createElement(tag);
+  e.textContent = text;
+  return Object.assign(e, props);
+}
+const say = (text, error = false) => {
+  $('message').textContent = text;
+  $('message').className = error ? 'error' : '';
+};
+
+async function api(path, body, raw) {
+  const res = await fetch(path, body === undefined && !raw ? {} : {
+    method: 'POST',
+    headers: { 'X-Panel': '1', 'Content-Type': raw ? 'application/octet-stream' : 'application/json' },
+    body: raw || JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (res.status === 401 && path !== '/api/login') showLogin();
+  if (!res.ok) throw new Error(data.error || res.status);
+  return data;
+}
+
+async function run(label, fn) {
+  say(`${label}…`);
+  try {
+    const note = await fn();
+    say(note || `${label}: 完了`);
+  } catch (e) {
+    say(e.message, true);
+  }
+  await refresh().catch(() => {});
+}
+
+function showLogin() {
+  clearInterval(timer);
+  $('app').hidden = true;
+  $('login').hidden = false;
+}
+
+async function refresh() {
+  const s = await api('/api/status');
+  $('login').hidden = true;
+  $('app').hidden = false;
+  $('stale').hidden = !s.velocityStale;
+  $('memory').textContent = `メモリ割り当て ${s.memory.used}MB / ${s.memory.limit || '上限なし'}${s.memory.limit ? 'MB' : ''}・Paper ${s.version}`;
+  if (!s.servers.some((x) => x.name === selected)) selected = 'lobby';
+
+  $('servers').replaceChildren(...s.servers.map((x) => {
+    const row = el('div', '', { className: `row${x.name === selected ? ' active' : ''}` });
+    const button = (text, onclick, disabled = false) => el('button', text, { onclick, disabled, type: 'button' });
+    const act = (path, label) => () => run(`${x.name} を${label}`, () => api(path, { server: x.name }).then(() => {}));
+    const off = x.status === 'stopped';
+    row.append(
+      button(x.name, () => selectServer(x.name)),
+      el('span', STATUS[x.status], { className: `status ${x.status}` }),
+      el('span', `${x.memory}MB`),
+      button('起動', act('/api/start', '起動'), !off),
+      button('停止', act('/api/stop', '停止'), off),
+      button('再起動', act('/api/restart', '再起動'), off),
+    );
+    if (x.name !== 'velocity' && x.name !== 'lobby') {
+      row.append(button('削除', () => {
+        if (confirm(`${x.name} を一覧から削除します。ファイルは trash フォルダに移ります。`)) act('/api/servers/remove', '削除')();
+      }, !off));
+    }
+    return row;
+  }));
+
+  $('selected').textContent = selected;
+  const { lines } = await api(`/api/log?server=${encodeURIComponent(selected)}`);
+  const box = $('log');
+  const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
+  box.textContent = lines.join('\n');
+  if (atEnd) box.scrollTop = box.scrollHeight;
+}
+
+async function loadPlugins() {
+  const server = selected;
+  const { plugins } = await api(`/api/plugins?server=${encodeURIComponent(server)}`);
+  $('plugins').replaceChildren(...(plugins.length ? plugins.map((p) => {
+    const li = el('li', `${p.file}${p.enabled ? '' : ' (無効)'} `);
+    li.append(el('button', p.enabled ? '無効にする' : '有効にする', {
+      onclick: () => run('プラグインを変更', async () => {
+        await api('/api/plugins/toggle', { server, file: p.file, enabled: !p.enabled });
+        await loadPlugins();
+      }),
+    }));
+    return li;
+  }) : [el('li', 'まだありません')]));
+}
+
+// ---------- ファイル管理 ----------
+let cwd = '';
+let editing = null; // { server, path }
+const join = (dir, name) => (dir ? `${dir}/${name}` : name);
+const closeEditor = () => { editing = null; $('editor').hidden = true; };
+
+async function loadFiles() {
+  const server = selected;
+  const { entries } = await api(`/api/files?${new URLSearchParams({ server, path: cwd })}`);
+  $('cwd').textContent = `${server}/${cwd}`;
+  $('up').disabled = !cwd;
+  $('files').replaceChildren(...entries.map((f) => {
+    const path = join(cwd, f.name);
+    const li = el('li', '');
+    const button = (text, onclick) => el('button', text, { type: 'button', onclick });
+    const change = (label, url, body) => run(label, async () => { await api(url, body); await loadFiles(); });
+    li.append(
+      button(f.dir ? `${f.name}/` : f.name, () => run('開く', async () => {
+        if (f.dir) { cwd = path; closeEditor(); await loadFiles(); return; }
+        const { text } = await api(`/api/file?${new URLSearchParams({ server, path })}`);
+        editing = { server, path };
+        $('editing').textContent = `${server}/${path}`;
+        $('editor').elements.content.value = text;
+        $('editor').hidden = false;
+      })),
+      el('span', f.dir ? ' ' : ` ${Math.ceil(f.size / 1024)}KB `),
+    );
+    if (!f.dir) li.append(el('a', 'ダウンロード', { href: `/api/download?${new URLSearchParams({ server, path })}` }));
+    li.append(
+      button('名前変更', () => {
+        const name = prompt('新しい名前', f.name);
+        if (name && name !== f.name) change('名前変更', '/api/files/rename', { server, path, to: join(cwd, name) });
+      }),
+      button('削除', () => {
+        if (confirm(`${path} を削除します (trash に移動)`)) change('削除', '/api/files/delete', { server, path });
+      }),
+    );
+    return li;
+  }));
+}
+
+function selectServer(name) {
+  selected = name;
+  cwd = '';
+  closeEditor();
+  $('results').replaceChildren();
+  run(`${name} を選択`, async () => { await loadPlugins(); await loadFiles(); });
+}
+
+$('up').onclick = () => { cwd = cwd.split('/').slice(0, -1).join('/'); closeEditor(); run('移動', loadFiles); };
+$('closeEditor').onclick = closeEditor;
+$('mkdir').onclick = () => {
+  const name = prompt('フォルダ名');
+  if (name) run('フォルダ作成', async () => { await api('/api/files/mkdir', { server: selected, path: join(cwd, name) }); await loadFiles(); });
+};
+$('newfile').onclick = () => {
+  const name = prompt('ファイル名');
+  if (!name) return;
+  editing = { server: selected, path: join(cwd, name) };
+  $('editing').textContent = `${selected}/${editing.path} (未保存)`;
+  $('editor').elements.content.value = '';
+  $('editor').hidden = false;
+};
+
+function onSubmit(id, fn) {
+  $(id).addEventListener('submit', (event) => {
+    event.preventDefault();
+    fn(event.target);
+  });
+}
+
+onSubmit('login', async (form) => {
+  $('loginError').textContent = '';
+  try {
+    await api('/api/login', { user: form.user.value, password: form.password.value });
+    form.reset();
+    await start();
+  } catch (e) {
+    $('loginError').textContent = e.message;
+  }
+});
+
+onSubmit('add', (form) => run('サーバーを追加', async () => {
+  const name = form.elements.name.value;
+  const r = await api('/api/servers/add', { name, gamemode: form.elements.gamemode.value, memory: Number(form.elements.memory.value) });
+  form.reset();
+  selected = name;
+  cwd = '';
+  closeEditor();
+  await loadPlugins();
+  await loadFiles();
+  return r.note;
+}));
+
+onSubmit('command', (form) => run('コマンドを送信', async () => {
+  await api('/api/command', { server: selected, command: form.elements.command.value });
+  form.reset();
+}));
+
+onSubmit('upload', (form) => run('アップロード', async () => {
+  const file = form.elements.file.files[0];
+  const q = new URLSearchParams({ server: selected, name: file.name });
+  await api(`/api/upload?${q}`, undefined, file);
+  form.reset();
+  await loadPlugins();
+}));
+
+onSubmit('search', (form) => run('検索', async () => {
+  const server = selected;
+  const q = new URLSearchParams({ server, q: form.elements.q.value });
+  const { hits } = await api(`/api/search?${q}`);
+  $('results').replaceChildren(...hits.map((h) => {
+    const li = el('li', '');
+    li.append(
+      el('a', h.title, { href: `https://modrinth.com/plugin/${encodeURIComponent(h.slug)}`, target: '_blank', rel: 'noreferrer' }),
+      el('span', ` ${h.description} `),
+      el('button', `${server} に入れる`, {
+        onclick: () => run(`${h.title} を導入`, async () => {
+          const r = await api('/api/plugins/install', { server, id: h.id });
+          await loadPlugins();
+          const extra = r.needs ? `。必須の依存プラグインが${r.needs}件あります。配布ページで確認してください` : '';
+          return `${r.file} を ${server} に入れました。再起動で反映されます${extra}`;
+        }),
+      }),
+    );
+    return li;
+  }));
+  return `${hits.length}件`;
+}));
+
+onSubmit('fileUpload', (form) => run('アップロード', async () => {
+  const file = form.elements.file.files[0];
+  const q = new URLSearchParams({ server: selected, path: join(cwd, file.name) });
+  await api(`/api/files/upload?${q}`, undefined, file);
+  form.reset();
+  await loadFiles();
+}));
+
+onSubmit('editor', (form) => run('保存', async () => {
+  await api('/api/files/save', { ...editing, content: form.elements.content.value });
+  $('editing').textContent = `${editing.server}/${editing.path}`;
+  await loadFiles();
+  return '保存しました。反映にはサーバーの再起動が必要な場合があります';
+}));
+
+$('logout').onclick = async () => { await api('/api/logout', {}).catch(() => {}); showLogin(); };
+
+async function start() {
+  await refresh();
+  await loadPlugins();
+  await loadFiles();
+  clearInterval(timer);
+  timer = setInterval(() => refresh().catch(() => {}), 3000);
+}
+start().catch(showLogin);

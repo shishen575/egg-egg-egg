@@ -1,0 +1,142 @@
+{
+    "_comment": "Velocity + Paper x3 + Geyser + Floodgate + playit",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-11-28T00:00:00+09:00",
+    "name": "Minecraft Network (Velocity + Paper x3)",
+    "author": "egg@example.com",
+    "description": "ロビー・サバイバル・クリエイティブを1サーバーで動かす。統合版対応(Geyser)、playit同梱。",
+    "features": null,
+    "docker_images": {
+        "Java 25": "ghcr.io/pterodactyl/yolks:java_25"
+    },
+    "file_denylist": [],
+    "startup": "./node/bin/node panel/panel.js",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\":\"[egg] READY\"}",
+        "logs": "{}",
+        "stop": "end"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# Pterodactyl インストールスクリプト (再インストールしても設定とワールドは残る)\n# apt は使わない。必要なのは curl と coreutils だけで、JSON は Node.js で読む\nset -Eeuo pipefail\nmkdir -p /mnt/server\ncd /mnt/server\n# ログはパネルの Files にある install.log で確認できる\nexec > >(tee install.log) 2>&1\ntrap 'echo \"インストール失敗: ${LINENO}行目: $BASH_COMMAND\"' ERR\necho \"インストール開始: $(date)\"\n\nUA=\"mc-network-egg/1.0\"\nMC_VERSION=\"${MC_VERSION:-26.3}\"\nVELOCITY_VERSION=\"${VELOCITY_VERSION:-4.3.1}\"\n\nget() { curl -fsSL --retry 5 --retry-connrefused --connect-timeout 20 -A \"$UA\" \"$@\"; }\n\n# fetch URL 保存先 sha256\nfetch() {\n  echo \"ダウンロード: $2\"\n  get -o \"$2.tmp\" \"$1\"\n  echo \"$3  $2.tmp\" | sha256sum -c -\n  mv \"$2.tmp\" \"$2\"\n}\n\ncase \"$(uname -m)\" in\n  x86_64) PLAYIT_ASSET=playit-linux-amd64; NODE_ARCH=x64 ;;\n  aarch64) PLAYIT_ASSET=playit-linux-aarch64; NODE_ARCH=arm64 ;;\n  *) echo \"未対応のCPU: $(uname -m)\"; exit 1 ;;\nesac\n\nmkdir -p velocity/plugins cache panel lobby/plugins\n\n# 最初に Node.js を入れる (管理プログラムと、以降の JSON の読み取りに使う)\nNODE_BASE=\"https://nodejs.org/dist/latest-v24.x\"\nSUMS=$(get \"$NODE_BASE/SHASUMS256.txt\")\nread -r NODE_SUM NODE_FILE <<<\"$(grep \"linux-$NODE_ARCH\\.tar\\.gz$\" <<<\"$SUMS\")\"\nfetch \"$NODE_BASE/$NODE_FILE\" node.tar.gz \"$NODE_SUM\"\nrm -rf node && mkdir node\ntar -xzf node.tar.gz -C node --strip-components=1\nrm node.tar.gz\n\n# json '式' : 標準入力の JSON を d として式を評価する\njson() {\n  ./node/bin/node -e 'let s=\"\";process.stdin.on(\"data\",c=>s+=c).on(\"end\",()=>{const v=new Function(\"d\",\"return \"+process.argv[1])(JSON.parse(s));if(v==null){console.error(\"値がありません: \"+process.argv[1]);process.exit(1)}console.log(v)})' \"$1\"\n}\n\npapermc() { # papermc プロジェクト バージョン 保存先\n  local meta url sum\n  meta=$(get \"https://fill.papermc.io/v3/projects/$1/versions/$2/builds/latest\")\n  url=$(json 'd.downloads[\"server:default\"].url' <<<\"$meta\")\n  sum=$(json 'd.downloads[\"server:default\"].checksums.sha256' <<<\"$meta\")\n  fetch \"$url\" \"$3\" \"$sum\"\n}\n\ngeysermc() { # geysermc プロジェクト 種類 保存先\n  local base meta ver build sum\n  base=\"https://download.geysermc.org/v2/projects/$1\"\n  meta=$(get \"$base/versions/latest/builds/latest\")\n  ver=$(json d.version <<<\"$meta\")\n  build=$(json d.build <<<\"$meta\")\n  sum=$(json \"d.downloads['$2'].sha256\" <<<\"$meta\")\n  fetch \"$base/versions/$ver/builds/$build/downloads/$2\" \"$3\" \"$sum\"\n}\n\npapermc velocity \"$VELOCITY_VERSION\" velocity/velocity.jar\npapermc paper \"$MC_VERSION\" cache/paper.jar\n# 既存のサーバーも指定バージョンに更新する\nfor jar in */server.jar; do\n  [ -f \"$jar\" ] && cp cache/paper.jar \"$jar\"\ndone\ngeysermc geyser velocity velocity/plugins/Geyser-Velocity.jar\ngeysermc floodgate velocity velocity/plugins/floodgate-velocity.jar\n\nRELEASE=$(get https://api.github.com/repos/playit-cloud/playit-agent/releases/latest)\nPLAYIT_URL=$(json \"d.assets.find(a=>a.name==='$PLAYIT_ASSET').browser_download_url\" <<<\"$RELEASE\")\nDIGEST=$(json \"d.assets.find(a=>a.name==='$PLAYIT_ASSET').digest\" <<<\"$RELEASE\")\nfetch \"$PLAYIT_URL\" playit \"${DIGEST#sha256:}\"\nchmod +x playit\n\n# ロビーのポータル用プラグイン (Advanced Portals)。既に入っていれば触らない\nif ! ls lobby/plugins/ | grep -qiE '^advanced-?portals'; then\n  AP=$(get \"https://api.modrinth.com/v2/project/advanced-portals/version?loaders=%5B%22paper%22%5D&game_versions=%5B%22$MC_VERSION%22%5D\")\n  PICK='(v=>v?(v.files.find(f=>f.primary)||v.files[0]):null)(d.find(v=>v.version_type===\"release\"))'\n  if [ \"$(json \"$PICK ? 'ok' : 'none'\" <<<\"$AP\")\" = ok ]; then\n    AP_URL=$(json \"$PICK.url\" <<<\"$AP\")\n    AP_SUM=$(json \"$PICK.hashes.sha512\" <<<\"$AP\")\n    AP_NAME=$(json \"$PICK.filename\" <<<\"$AP\")\n    get -o ap.tmp \"$AP_URL\"\n    echo \"$AP_SUM  ap.tmp\" | sha512sum -c -\n    mv ap.tmp \"lobby/plugins/$AP_NAME\"\n  else\n    echo \"警告: $MC_VERSION 対応の Advanced Portals がないため、ポータルは入れていません\"\n  fi\nfi\n\nbase64 -d <<'__EGG_FILE__' | gunzip > panel/panel.js\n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\nVH5Gel4AAA==\n__EGG_FILE__\nbase64 -d <<'__EGG_FILE__' | gunzip > panel/index.html\nH4sIAAAAAAACCp1XX2/URhB/v0+x3SeQOI6EUhVk+6ESjzz2qeVhY2/iDes/rNeXplWlsx0glxAR\nihKI1EICNIFGIUj8aWhT8mHmnJBvUe3ad+c75YD25e48Mzvzm5nfzPqML5zAlrMhRa70uFUz1Bfi\nxJ8y8TTBSkCJY9UMj0qCbJeIiEoTx3Ky/jXuin3iURM3GZ0JAyExsgNfUl+aeIY50jUd2mQ2reuH\nM4j5TDLC65FNODXHlBPJJKcWpG8g24dsGbL9oxcbR8s3jUahqRmc+deQoNzEkZzlNHIplRi5gk6a\nuKFFZ+0oUr4aJd6JwJm1asZkIDzEHBPzYIr5GLnMcahv1RAy3LETQ7pjWsvJBOUWZJvKIH0L2X6+\nvIQM5oexLBOOIyowIrEM7MALOZWlTGkxEvR6zAR1LKNR+Kp6vQvpO8h2dfD2oNeQRNFMIByMVFuq\nz4OR7FgI6st6X39ixIlYysC3INuB9CWkTyF7ZTRKodKHyOYkikxMhQgE7tfqsn62jEaoqqrqaNVq\nhkeYr21IGA5WkxKHCvXzU6VFyIhCUnjxqBeIWRVFiUptga6LJIgl7sF/DOkmZPMDGTT6oY2w9BpF\nZEr1IOBUUYbIOCpT6RlFknCKu9nPENFnRxU7pL/k7YXjtaeQ3Ifkvf58BK20SXlgMzmLlMHNpQ9v\n/swXVyBZg3QRkmedvdaHzS1IFiFtH76dh2Ren107ld94lt/bgOR2Z6+V/7WZz986XN2BZAXS24XF\naWilGqhCGlFbsqBbF3d8AJnRcMdLjcOaRU5UNKnQqTqsWSp7I0AcBxcyNEi5grAhJzZ1A+5QYeJ8\neSlvL6FTnfeLl5DHfDZFPHoao5BISYVv4u9I/cer6uNc/eL39as/nTszdvHnCge7cSLKqd0NpJx4\ngUN7MBAyglCliJqEx6pXsWiyJuG4SHVZM3YZsm2jURiOPGkLSiRrUnVyF7I/IH2mD9+E9Alkq588\nT5wm9WUstIPHkLUhW4PsFWQJZE90uQcdGI0itRMrWvK6HGE/9ibUqvCYb+ILY+MYRZKGJh6/8BXu\nhh87N/5lpXxXvum67Q7wICc/HPyTL6xX50AhKqa0wFYyp0IjTQKHSsI47lPqONk7XHjY2du5VJnL\nIjXq9CazQjb3fDmORsM9X8pCQbvzqudM0GHy2YHnEX8EAbvKQQ5C+gqyh7oH7ZKJQYgKZp4+gWpl\nLY5bSedg4+TS9DNI7kHyYqCoyQvI7kP2vLIn+/l194QfSIqtovqQzh3NbeQL7/Lbq5DsQis50Wtl\nO2zld5YOH6xX5x1a6VBYSHY7BxvH6/uQbEGypBZKmiq3yTokd9W6ufG7Pr4JyR0tXIFkrrs2NNyY\n65qHPJ5ivl4HMR9uSBzygIzoxyRTq7Egb/Gb2DYNpYnPThMxuvTTRKh9qOcn02ntFFfcKKJWAUWU\nCNs9GdD1IWpcCRzBfOkiSLYOn/569PrxaFCF/iMIymoJGsVc9qpVIfsKpBu6N9u9m2wEMfL114ft\nVnWS7Jn+EKFTlavkUdUvJLtIChK5SEufK1HWgmT7aOtvSBfKq6HfYLXwy8ATROChlMvOFQ+47Da2\nOnsLkOwNFuJjZ7xrDhPYOlx9qQHPVaF9vhefzmgKDfkpEx9uS//aKruizo5gsFJ9+59YPIoixdwW\nzYNk+//xlzpMqjeo/ktRcQFKEfhTPQvm6w1ZSHtGkv4giaCktw/1CzRGUUg5t11qXzPxJOERVWe7\nxsNZdA5+y3cefH5nbB5E9HKB2jpebUPyANLFz7hTjIZ6DbRqRmQLFkoUCdvEDRKGZ6d1qwqxsivf\nwhvFn4t/ARZ5pKxtDAAA\n__EGG_FILE__\nbase64 -d <<'__EGG_FILE__' | gunzip > panel/app.js\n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\n__EGG_FILE__\nbase64 -d <<'__EGG_FILE__' | gunzip > panel/style.css\nH4sIAAAAAAACCqVU266bMBB8P1+xVdS3OIIkTYmR+iNVHwxeYFtjW/ZySBqdf69MgJNUrVSpL4jL\neGZ3ZxYZnGO4Qe2MCyLWHfYowVDbMWgVfpTQOMuiUT2Zq4R4jYy9GGgLUdkoIgZqSnh7qZy+wg16\nFVqyEjJQA7sSenURI2nuJBSnzF9K8Eprsq2E/JQeDVkUHSY9CfnuU+L62pHWaL/BDTRFb9RVgnUW\n4QP13gVWlhNsY1xLdhJdRQ77SWQpI89eu7mSlakNpEtolZeQ7xN4ZTKqQvMo+gA93pEdKo3hEdMY\nvJTTVYwhIdP1iV8Zaq0gxj5KqNEyhhK+D5GpuYraWUbLEqJXNYoKeUS0SYqsH3gLEQ3WvIVqYHap\n2+SHBLIdBuKHeR79BYp7lY0L/b/WWPy1xGWIhb9Almh3wY3/T7sWPEEqFzQGUTlm10vI/QWiM6Rh\nUxTFcVX9ArKhEFnUHRmdPCe7eH7GvgTGC4tJT4LBhpeTO1UzvSLcoFL1jza4wWoJm6M6Z7jfVxMs\nsuIhPpOeEun6bRcGa8m2y6JI2OzVWR/VIyayCky23cL7G+f987H6XKgsez7mvMfUk/OqJr5K2J0S\nwIdU9rIbh2xKtnvF0Bg3yjnWT13leV6uSlrr34c9rXKkn7hEc+yIUUzRk+ADiruDby+GHpb5dA/A\nIj2brex17DDg1AuG4MJDm/pwmN6PKqTMzi4nY+5BnT1epjGXOQPmFO+sY3way+enFnbn2aNK/WEj\n31P49rJpyGCcV2gL86NaWxThPuMZnrKkAqbvcxryLPtYvltx/8ncFzENEgYSvbNuGuQW1ttE9gu3\nCzItYQUAAA==\n__EGG_FILE__\n\necho \"インストール完了\"\n",
+            "container": "ghcr.io/pterodactyl/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Minecraft EULAへの同意",
+            "description": "https://aka.ms/MinecraftEULA を読み、同意する場合は true",
+            "env_variable": "EULA",
+            "default_value": "false",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "管理画面ユーザー名",
+            "description": "",
+            "env_variable": "PANEL_USER",
+            "default_value": "admin",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:32",
+            "field_type": "text"
+        },
+        {
+            "name": "管理画面パスワード",
+            "description": "12文字以上。空なら管理画面は起動しない",
+            "env_variable": "PANEL_PASSWORD",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|min:12|max:128",
+            "field_type": "text"
+        },
+        {
+            "name": "管理画面ポート",
+            "description": "追加の割り当てに同じ番号を登録する。インターネットに公開しないこと",
+            "env_variable": "PANEL_PORT",
+            "default_value": "8080",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:1024|max:65535",
+            "field_type": "text"
+        },
+        {
+            "name": "playit シークレットキー",
+            "description": "playit.gg で作ったエージェントのシークレットキー。他人に見せないこと",
+            "env_variable": "PLAYIT_SECRET",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|alpha_num|max:128",
+            "field_type": "text"
+        },
+        {
+            "name": "Paper バージョン",
+            "description": "変更後は再インストール",
+            "env_variable": "MC_VERSION",
+            "default_value": "26.3",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:20",
+            "field_type": "text"
+        },
+        {
+            "name": "Velocity バージョン",
+            "description": "変更後は再インストール",
+            "env_variable": "VELOCITY_VERSION",
+            "default_value": "4.3.1",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:20",
+            "field_type": "text"
+        },
+        {
+            "name": "Velocity メモリ(MB)",
+            "description": "Geyserを含む",
+            "env_variable": "VELOCITY_MEMORY",
+            "default_value": "768",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:256",
+            "field_type": "text"
+        },
+        {
+            "name": "ロビー メモリ(MB)",
+            "description": "",
+            "env_variable": "LOBBY_MEMORY",
+            "default_value": "1024",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:512",
+            "field_type": "text"
+        },
+        {
+            "name": "サバイバル メモリ(MB)",
+            "description": "",
+            "env_variable": "SURVIVAL_MEMORY",
+            "default_value": "3072",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:512",
+            "field_type": "text"
+        },
+        {
+            "name": "クリエイティブ メモリ(MB)",
+            "description": "",
+            "env_variable": "CREATIVE_MEMORY",
+            "default_value": "2048",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:512",
+            "field_type": "text"
+        }
+    ]
+}

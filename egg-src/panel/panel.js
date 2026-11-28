@@ -1,0 +1,491 @@
+'use strict';
+// Velocity + Paper (複数) + playit をまとめて管理する。依存パッケージなし。
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+const readline = require('readline');
+const { spawn } = require('child_process');
+
+const ROOT = path.resolve(__dirname, '..');
+const env = process.env;
+const MC_VERSION = env.MC_VERSION || '26.3';
+const SERVER_PORT = Number(env.SERVER_PORT) || 25565;
+const SERVER_MEMORY = Number(env.SERVER_MEMORY) || 0; // 0 は上限なし
+const PANEL_PORT = Number(env.PANEL_PORT) || 8080;
+const PANEL_USER = env.PANEL_USER || 'admin';
+const PANEL_PASSWORD = env.PANEL_PASSWORD || '';
+const PANEL_ON = PANEL_PASSWORD.length >= 12;
+const GAMEMODES = ['survival', 'creative', 'adventure'];
+const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
+const JAR_RE = /^[A-Za-z0-9][A-Za-z0-9._+() -]{0,120}\.jar$/;
+const RESERVED = ['velocity', 'all', 'end', 'stop', 'try', 'panel', 'cache', 'node', 'trash', 'playit', 'playit-certs'];
+const UA = 'mc-network-egg/1.0';
+const MAX_UPLOAD = 100 * 1024 * 1024;
+
+const p = (...a) => path.join(ROOT, ...a);
+const exists = (f) => fs.existsSync(f);
+const writeNew = (f, text) => { if (!exists(f)) fs.writeFileSync(f, text); };
+const log = (m) => console.log(`[egg] ${m}`);
+const fail = (msg, status = 400) => Object.assign(new Error(msg), { status });
+
+if ((env.EULA || '').toLowerCase() !== 'true') {
+  log('Minecraft EULA (https://aka.ms/MinecraftEULA) に同意する場合は、変数 EULA を true にしてください。');
+  process.exit(1);
+}
+
+// ---------- サーバー一覧と設定ファイル ----------
+const STATE = p('servers.json');
+const mem = (v, d) => Number(v) || d;
+let servers = exists(STATE) ? JSON.parse(fs.readFileSync(STATE, 'utf8')) : [
+  { name: 'lobby', port: 25566, memory: mem(env.LOBBY_MEMORY, 1024), gamemode: 'adventure' },
+  { name: 'survival', port: 25567, memory: mem(env.SURVIVAL_MEMORY, 3072), gamemode: 'survival' },
+  { name: 'creative', port: 25568, memory: mem(env.CREATIVE_MEMORY, 2048), gamemode: 'creative' },
+];
+const VELOCITY_MEMORY = mem(env.VELOCITY_MEMORY, 768);
+const saveState = () => fs.writeFileSync(STATE, JSON.stringify(servers, null, 2));
+
+fs.mkdirSync(p('velocity', 'plugins'), { recursive: true });
+writeNew(p('velocity', 'forwarding.secret'), crypto.randomBytes(24).toString('hex'));
+const SECRET = fs.readFileSync(p('velocity', 'forwarding.secret'), 'utf8').trim();
+
+function setupBackend(s) {
+  fs.mkdirSync(p(s.name, 'config'), { recursive: true });
+  fs.mkdirSync(p(s.name, 'plugins'), { recursive: true });
+  if (!exists(p(s.name, 'server.jar'))) fs.copyFileSync(p('cache', 'paper.jar'), p(s.name, 'server.jar'));
+  fs.writeFileSync(p(s.name, 'eula.txt'), 'eula=true\n');
+  writeNew(p(s.name, 'server.properties'), [
+    'server-ip=127.0.0.1', `server-port=${s.port}`, 'online-mode=false', 'enforce-secure-profile=false',
+    `gamemode=${s.gamemode}`, `force-gamemode=${s.gamemode !== 'survival'}`, `motd=${s.name}`, '',
+  ].join('\n'));
+  writeNew(p(s.name, 'config', 'paper-global.yml'),
+    `proxies:\n  velocity:\n    enabled: true\n    online-mode: true\n    secret: '${SECRET}'\n`);
+}
+
+// velocity.toml の [servers] と bind だけを書き換える
+function writeVelocityConfig() {
+  const file = p('velocity', 'velocity.toml');
+  writeNew(file, [
+    'config-version = "2.8"', 'bind = "0.0.0.0:25565"', 'motd = "<green>My Server</green>"',
+    'online-mode = true', 'force-key-authentication = false', 'player-info-forwarding-mode = "modern"',
+    'forwarding-secret-file = "forwarding.secret"', '', '[servers]', '', '[forced-hosts]', '',
+  ].join('\n'));
+  const first = servers.some((s) => s.name === 'lobby') ? 'lobby' : servers[0].name;
+  const block = ['[servers]', ...servers.map((s) => `${s.name} = "127.0.0.1:${s.port}"`), `try = ["${first}"]`, '', ''].join('\n');
+  let text = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+  text = text.replace(/^bind\s*=.*$/m, `bind = "0.0.0.0:${SERVER_PORT}"`);
+  // 次の見出し行 ([...]) の直前まで。try の配列の行は見出しとみなさない
+  const section = /^\[servers\][^\n]*\n(?:(?!\[[A-Za-z-]+\]\s*$)[^\n]*(?:\n|$))*/m;
+  text = section.test(text) ? text.replace(section, () => block) : `${text}\n${block}`;
+  fs.writeFileSync(file, text);
+}
+
+// ---------- プロセス管理 ----------
+const procs = new Map(); // name -> { child, status, lines }
+let velocityStale = false;
+let shuttingDown = false;
+let announced = false;
+
+const proc = (name) => {
+  if (!procs.has(name)) procs.set(name, { child: null, status: 'stopped', lines: [] });
+  return procs.get(name);
+};
+function record(name, line) {
+  console.log(`[${name}] ${line}`);
+  const { lines } = proc(name);
+  lines.push(line);
+  if (lines.length > 500) lines.shift();
+}
+const dirOf = (name) => p(name);
+const known = (name) => name === 'velocity' || servers.some((s) => s.name === name);
+const memOf = (name) => (name === 'velocity' ? VELOCITY_MEMORY : servers.find((s) => s.name === name).memory);
+const running = (name) => Boolean(proc(name).child);
+const usedMemory = () => [...procs].filter(([, v]) => v.child).reduce((n, [k]) => n + memOf(k), 0);
+
+function start(name) {
+  if (!known(name)) throw fail('そのサーバーはありません', 404);
+  if (running(name)) throw fail('すでに起動しています');
+  if (SERVER_MEMORY && usedMemory() + memOf(name) > SERVER_MEMORY) {
+    throw fail(`メモリが足りません (使用中 ${usedMemory()}MB + ${memOf(name)}MB > 上限 ${SERVER_MEMORY}MB)`);
+  }
+  if (name === 'velocity') { writeVelocityConfig(); velocityStale = false; } else setupBackend(servers.find((s) => s.name === name));
+
+  const args = ['-Xms128M', `-Xmx${memOf(name)}M`, '-Dterminal.jline=false', '-Dterminal.ansi=false',
+    '-jar', name === 'velocity' ? 'velocity.jar' : 'server.jar'];
+  if (name !== 'velocity') args.push('--nogui');
+  const bin = env.JAVA_BIN || 'java';
+  const [cmd, full] = bin.endsWith('.js') ? [process.execPath, [bin, ...args]] : [bin, args]; // .js はテスト用
+
+  const state = proc(name);
+  const child = spawn(cmd, full, { cwd: dirOf(name), stdio: ['pipe', 'pipe', 'pipe'] });
+  state.child = child;
+  state.status = 'starting';
+  child.stdin.on('error', () => {});
+  for (const stream of [child.stdout, child.stderr]) {
+    readline.createInterface({ input: stream }).on('line', (line) => {
+      record(name, line);
+      if (line.includes('Done (') && state.status === 'starting') {
+        state.status = 'running';
+        if (name === 'velocity' && !announced) { announced = true; log('READY'); }
+      }
+    });
+  }
+  const done = (why) => {
+    if (state.child !== child) return;
+    state.child = null;
+    state.status = 'stopped';
+    record(name, `--- 終了しました (${why}) ---`);
+    // 管理画面がないと復旧できないので、Velocity が落ちたら全体を終了する
+    if (name === 'velocity' && !PANEL_ON && !shuttingDown) shutdown(1);
+  };
+  child.on('error', (e) => done(e.message));
+  child.on('close', (code) => done(`code ${code}`));
+}
+
+function send(name, command) {
+  const { child } = proc(name);
+  if (!child) throw fail(`${name} は起動していません`);
+  child.stdin.write(`${command.replace(/[\r\n]+/g, ' ')}\n`);
+}
+
+function stop(name) {
+  const { child } = proc(name);
+  if (!child) return Promise.resolve();
+  proc(name).status = 'stopping';
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => child.kill('SIGKILL'), 90000);
+    child.once('close', () => { clearTimeout(timer); resolve(); });
+    child.stdin.write(name === 'velocity' ? 'end\n' : 'stop\n');
+  });
+}
+
+let playit = null;
+function startPlayit() {
+  if (!env.PLAYIT_SECRET) return log('PLAYIT_SECRET が空なので playit は起動しません');
+  fs.writeFileSync(p('playit.toml'), `secret_key = ${JSON.stringify(env.PLAYIT_SECRET)}\n`, { mode: 0o600 });
+  playit = spawn(p('playit'), ['--secret-path', p('playit.toml'), '--socket-path', '/tmp/playit.sock',
+    '--cert-dir', p('playit-certs'), '--platform-docker'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  for (const stream of [playit.stdout, playit.stderr]) {
+    readline.createInterface({ input: stream }).on('line', (l) => console.log(`[playit] ${l}`));
+  }
+  playit.on('error', (e) => log(`playit を起動できません: ${e.message}`));
+  playit.on('close', () => { if (!shuttingDown) log('playit が終了しました。外部から接続できません'); });
+}
+
+async function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('停止します');
+  await Promise.all([...procs.keys()].map(stop));
+  if (playit) playit.kill();
+  process.exit(code);
+}
+process.on('SIGTERM', () => shutdown());
+process.on('SIGINT', () => shutdown());
+
+// パネルのコンソール: "survival op 名前" / "all say こんにちは" / 指定なしは Velocity
+readline.createInterface({ input: process.stdin }).on('line', (input) => {
+  const line = input.trim();
+  if (!line) return;
+  if (line === 'end' || line === 'stop') return void shutdown();
+  const [head, ...rest] = line.split(' ');
+  try {
+    if (head === 'all') servers.filter((s) => running(s.name)).forEach((s) => send(s.name, rest.join(' ')));
+    else if (known(head) && rest.length) send(head, rest.join(' '));
+    else send('velocity', line);
+  } catch (e) { log(e.message); }
+});
+
+// ---------- サーバー追加・削除、プラグイン ----------
+function addServer({ name, gamemode, memory }) {
+  name = String(name || '');
+  memory = Number(memory);
+  if (!NAME_RE.test(name) || RESERVED.includes(name)) throw fail('名前は英小文字で始まる20文字以内 (英小文字・数字・-) にしてください');
+  if (known(name) || exists(p(name))) throw fail('同じ名前があります');
+  if (!GAMEMODES.includes(gamemode)) throw fail('ゲームモードが不正です');
+  if (!Number.isInteger(memory) || memory < 512 || memory > 32768) throw fail('メモリは512〜32768MBです');
+  const s = { name, gamemode, memory, port: Math.max(25565, ...servers.map((x) => x.port)) + 1 };
+  if (s.port === SERVER_PORT) s.port += 1;
+  setupBackend(s);
+  servers.push(s);
+  saveState();
+  writeVelocityConfig();
+  // 切断なしで Velocity に登録し、ロビーから移動できるようにする
+  if (running('velocity')) send('velocity', 'velocity reload');
+  try {
+    start(name);
+  } catch (e) {
+    return { note: `${name} を追加しましたが、起動できません: ${e.message}` };
+  }
+  return { note: `${name} を追加して起動しました。起動後、ロビーで /server ${name} と入力すると移動できます` };
+}
+
+// ---------- ファイル管理 (各サーバーのフォルダ内だけ) ----------
+const MAX_EDIT = 1024 * 1024;
+const inside = (base, target) => target === base || target.startsWith(base + path.sep);
+
+function resolveFile(server, rel, { allowRoot = false } = {}) {
+  if (!known(server)) throw fail('そのサーバーはありません', 404);
+  const base = p(server);
+  const target = path.resolve(base, `./${rel}`);
+  if (rel.includes('\0') || !inside(base, target) || (!allowRoot && target === base)) throw fail('そのパスは使えません');
+  // リンクをたどってフォルダの外に出ないことを確認する
+  let probe = target;
+  while (!exists(probe)) probe = path.dirname(probe);
+  if (!inside(fs.realpathSync(base), fs.realpathSync(probe))) throw fail('そのパスは使えません');
+  return target;
+}
+const must = (file) => { if (!exists(file)) throw fail('ファイルがありません', 404); return file; };
+
+function listFiles(server, rel) {
+  const dir = must(resolveFile(server, rel, { allowRoot: true }));
+  if (!fs.statSync(dir).isDirectory()) throw fail('フォルダではありません');
+  return fs.readdirSync(dir, { withFileTypes: true })
+    .map((e) => ({ name: e.name, dir: e.isDirectory(), size: e.isFile() ? fs.statSync(path.join(dir, e.name)).size : 0 }))
+    .sort((a, b) => b.dir - a.dir || a.name.localeCompare(b.name));
+}
+function readText(server, rel) {
+  const file = must(resolveFile(server, rel));
+  const stat = fs.statSync(file);
+  if (!stat.isFile() || stat.size > MAX_EDIT) throw fail('編集できるのは1MBまでのテキストファイルです');
+  const data = fs.readFileSync(file);
+  if (data.includes(0)) throw fail('テキストファイルではありません。ダウンロードしてください');
+  return data.toString('utf8');
+}
+function writeFile(server, rel, data) {
+  const file = resolveFile(server, rel);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, data);
+}
+function deleteFile(server, rel) {
+  const file = must(resolveFile(server, rel));
+  const bin = p('trash', 'files', `${server}-${Date.now()}`);
+  fs.mkdirSync(bin, { recursive: true });
+  fs.renameSync(file, path.join(bin, path.basename(file))); // 消さずに退避
+}
+function renameFile(server, rel, to) {
+  const from = must(resolveFile(server, rel));
+  const dest = resolveFile(server, to);
+  if (exists(dest)) throw fail('同じ名前があります');
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.renameSync(from, dest);
+}
+
+function removeServer(name) {
+  if (name === 'lobby' || name === 'velocity') throw fail('ロビーと Velocity は削除できません');
+  if (!known(name)) throw fail('そのサーバーはありません', 404);
+  if (running(name)) throw fail('先に停止してください');
+  fs.mkdirSync(p('trash'), { recursive: true });
+  fs.renameSync(p(name), p('trash', `${name}-${Date.now()}`)); // ワールドは消さずに退避
+  servers = servers.filter((s) => s.name !== name);
+  procs.delete(name);
+  saveState();
+  writeVelocityConfig();
+  velocityStale = true;
+}
+
+const pluginDir = (name) => {
+  if (!known(name)) throw fail('そのサーバーはありません', 404);
+  return p(name, 'plugins');
+};
+function listPlugins(name) {
+  const dir = pluginDir(name);
+  if (!exists(dir)) return [];
+  return fs.readdirSync(dir).filter((f) => f.endsWith('.jar') || f.endsWith('.jar.disabled'))
+    .map((f) => ({ file: f.replace(/\.disabled$/, ''), enabled: f.endsWith('.jar') }));
+}
+function savePlugin(name, file, data) {
+  if (!JAR_RE.test(file)) throw fail('ファイル名が使えません (.jar のみ、半角)');
+  if (data.length < 4 || data.readUInt32LE(0) !== 0x04034b50) throw fail('jar ファイルではありません');
+  const dir = pluginDir(name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, file), data);
+}
+function togglePlugin(name, file, enabled) {
+  if (!JAR_RE.test(file)) throw fail('ファイル名が不正です');
+  const on = path.join(pluginDir(name), file);
+  const [from, to] = enabled ? [`${on}.disabled`, on] : [on, `${on}.disabled`];
+  if (!exists(from)) throw fail('ファイルがありません', 404);
+  fs.rmSync(to, { force: true });
+  fs.renameSync(from, to);
+}
+
+async function modrinth(url) {
+  const res = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(30000) });
+  if (!res.ok) throw fail(`Modrinth でエラー (${res.status})`, 502);
+  return res;
+}
+const loaderOf = (name) => (name === 'velocity' ? 'velocity' : 'paper');
+async function searchPlugins(name, query) {
+  const q = new URLSearchParams({
+    query, limit: '10',
+    facets: JSON.stringify([['project_type:plugin'], [`categories:${loaderOf(name)}`]]),
+  });
+  const body = await (await modrinth(`https://api.modrinth.com/v2/search?${q}`)).json();
+  return body.hits.map((h) => ({ id: h.project_id, title: h.title, description: h.description, slug: h.slug }));
+}
+async function installPlugin(name, id) {
+  pluginDir(name);
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw fail('ID が不正です');
+  const q = new URLSearchParams({ loaders: JSON.stringify([loaderOf(name)]) });
+  if (name !== 'velocity') q.set('game_versions', JSON.stringify([MC_VERSION]));
+  const versions = await (await modrinth(`https://api.modrinth.com/v2/project/${id}/version?${q}`)).json();
+  const version = versions.find((v) => v.version_type === 'release') || versions[0];
+  if (!version) throw fail(`${MC_VERSION} に対応した版がありません`);
+  const file = version.files.find((f) => f.primary) || version.files[0];
+  if (new URL(file.url).origin !== 'https://cdn.modrinth.com') throw fail('想定外の配布元です', 502);
+  const data = Buffer.from(await (await modrinth(file.url)).arrayBuffer());
+  if (crypto.createHash('sha512').update(data).digest('hex') !== file.hashes.sha512) throw fail('ハッシュが一致しません', 502);
+  savePlugin(name, file.filename, data);
+  return { file: file.filename, needs: version.dependencies.filter((d) => d.dependency_type === 'required').length };
+}
+
+// ---------- Web ----------
+const sessions = new Map(); // token -> 期限
+const attempts = new Map(); // IP -> { count, until }
+const SESSION_MS = 12 * 3600 * 1000;
+const salt = crypto.randomBytes(16);
+const hash = (s) => crypto.scryptSync(s, salt, 32);
+const userHash = hash(PANEL_USER);
+const passHash = hash(PANEL_PASSWORD);
+
+const cookie = (req) => /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie || '')?.[1];
+const authed = (req) => (sessions.get(cookie(req)) || 0) > Date.now();
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(fail('大きすぎます', 413)); req.destroy(); } else chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+const readJson = async (req, limit = 16 * 1024) => {
+  try { return JSON.parse((await readBody(req, limit)).toString() || '{}'); } catch (e) { throw e.status ? e : fail('JSON が不正です'); }
+};
+
+const STATIC = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'] };
+
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://x');
+  const json = (status, body, headers = {}) => {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+    res.end(JSON.stringify(body));
+  };
+  res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; form-action 'self'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  if (req.method === 'GET' && STATIC[url.pathname]) {
+    const [file, type] = STATIC[url.pathname];
+    res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8` });
+    return res.end(fs.readFileSync(path.join(__dirname, file)));
+  }
+  // 他サイトからの操作を防ぐ: 変更系はこの独自ヘッダーが必須
+  if (req.method !== 'GET' && req.headers['x-panel'] !== '1') return json(403, { error: '拒否しました' });
+
+  if (url.pathname === '/api/login' && req.method === 'POST') {
+    const ip = req.socket.remoteAddress;
+    const a = attempts.get(ip) || { count: 0, until: 0 };
+    if (a.until > Date.now()) return json(429, { error: '失敗が続いたため、5分ほど待ってください' });
+    const { user, password } = await readJson(req);
+    const okUser = crypto.timingSafeEqual(hash(String(user || '')), userHash);
+    const okPass = crypto.timingSafeEqual(hash(String(password || '')), passHash);
+    if (!(okUser && okPass)) {
+      a.count += 1;
+      if (a.count >= 5) { a.count = 0; a.until = Date.now() + 5 * 60 * 1000; }
+      attempts.set(ip, a);
+      return json(401, { error: 'ユーザー名かパスワードが違います' });
+    }
+    attempts.delete(ip);
+    const token = crypto.randomBytes(32).toString('hex');
+    sessions.set(token, Date.now() + SESSION_MS);
+    return json(200, {}, { 'Set-Cookie': `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}` });
+  }
+  if (!authed(req)) return json(401, { error: 'ログインしてください' });
+
+  const route = `${req.method} ${url.pathname}`;
+  const q = (k) => url.searchParams.get(k) || '';
+  if (route === 'POST /api/logout') { sessions.delete(cookie(req)); return json(200, {}); }
+  if (route === 'GET /api/status') {
+    return json(200, {
+      memory: { used: usedMemory(), limit: SERVER_MEMORY }, velocityStale, version: MC_VERSION,
+      servers: [{ name: 'velocity', memory: VELOCITY_MEMORY }, ...servers]
+        .map((s) => ({ name: s.name, memory: s.memory, gamemode: s.gamemode, status: proc(s.name).status })),
+    });
+  }
+  if (route === 'GET /api/log') return json(200, { lines: known(q('server')) ? proc(q('server')).lines.slice(-200) : [] });
+  if (route === 'GET /api/plugins') return json(200, { plugins: listPlugins(q('server')) });
+  if (route === 'GET /api/search') return json(200, { hits: await searchPlugins(q('server'), q('q').slice(0, 80)) });
+  if (route === 'POST /api/upload') {
+    savePlugin(q('server'), q('name'), await readBody(req, MAX_UPLOAD));
+    return json(200, {});
+  }
+  if (route === 'GET /api/files') return json(200, { entries: listFiles(q('server'), q('path')) });
+  if (route === 'GET /api/file') return json(200, { text: readText(q('server'), q('path')) });
+  if (route === 'GET /api/download') {
+    const file = must(resolveFile(q('server'), q('path')));
+    if (!fs.statSync(file).isFile()) throw fail('ファイルではありません');
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(path.basename(file))}`,
+    });
+    return fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
+  }
+  if (route === 'POST /api/files/upload') {
+    writeFile(q('server'), q('path'), await readBody(req, MAX_UPLOAD));
+    return json(200, {});
+  }
+  if (route === 'POST /api/files/save') {
+    const b = await readJson(req, 4 * MAX_EDIT);
+    writeFile(String(b.server || ''), String(b.path || ''), String(b.content ?? ''));
+    return json(200, {});
+  }
+  if (req.method !== 'POST') return json(404, { error: 'ありません' });
+
+  const body = await readJson(req);
+  const name = String(body.server || '');
+  switch (url.pathname) {
+    case '/api/start': start(name); break;
+    case '/api/stop': await stop(name); break;
+    case '/api/restart':
+      if (!known(name)) throw fail('そのサーバーはありません', 404);
+      await stop(name); start(name); break;
+    case '/api/command': send(name, String(body.command || '').slice(0, 500)); break;
+    case '/api/servers/add': return json(200, addServer(body));
+    case '/api/files/delete': deleteFile(name, String(body.path || '')); break;
+    case '/api/files/rename': renameFile(name, String(body.path || ''), String(body.to || '')); break;
+    case '/api/files/mkdir': fs.mkdirSync(resolveFile(name, String(body.path || '')), { recursive: true }); break;
+    case '/api/servers/remove': removeServer(name); break;
+    case '/api/plugins/toggle': togglePlugin(name, String(body.file || ''), Boolean(body.enabled)); break;
+    case '/api/plugins/install': return json(200, await installPlugin(name, String(body.id || '')));
+    default: return json(404, { error: 'ありません' });
+  }
+  return json(200, {});
+}
+
+// ---------- 起動 ----------
+servers.forEach(setupBackend);
+saveState();
+writeVelocityConfig();
+for (const name of [...servers.map((s) => s.name), 'velocity']) {
+  try { start(name); } catch (e) { log(`${name}: ${e.message}`); }
+}
+startPlayit();
+
+if (PANEL_ON) {
+  http.createServer((req, res) => {
+    handle(req, res).catch((e) => {
+      if (!e.status) console.error(e);
+      if (res.headersSent || res.destroyed) return;
+      res.writeHead(e.status || 500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: e.status ? e.message : '内部エラーです。コンソールを確認してください' }));
+    });
+  }).on('error', (e) => log(`管理画面を開けません: ${e.message}`))
+    .listen(PANEL_PORT, env.PANEL_BIND || '0.0.0.0', () => log(`管理画面: ポート ${PANEL_PORT}`));
+} else {
+  log('PANEL_PASSWORD が12文字未満なので、管理画面は起動しません');
+}
