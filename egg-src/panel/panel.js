@@ -10,12 +10,13 @@ const { spawn } = require('child_process');
 const ROOT = path.resolve(__dirname, '..');
 const env = process.env;
 const MC_VERSION = env.MC_VERSION || '26.3';
-const SERVER_PORT = Number(env.SERVER_PORT) || 25565;
+const SERVER_PORT = Number(env.SERVER_PORT) || 25565; // パネルが自動で割り当てたポート
 const SERVER_MEMORY = Number(env.SERVER_MEMORY) || 0; // 0 は上限なし
-const PANEL_PORT = Number(env.PANEL_PORT) || 8080;
 const PANEL_USER = env.PANEL_USER || 'admin';
 const PANEL_PASSWORD = env.PANEL_PASSWORD || '';
 const PANEL_ON = PANEL_PASSWORD.length >= 12;
+// 管理画面は割り当てポートで開く。その場合 Minecraft はコンテナ内の別ポートで待ち受ける (playit はここに接続する)
+const VELOCITY_PORT = !PANEL_ON ? SERVER_PORT : SERVER_PORT === 25565 ? 25564 : 25565;
 const GAMEMODES = ['survival', 'creative', 'adventure'];
 const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
 const JAR_RE = /^[A-Za-z0-9][A-Za-z0-9._+() -]{0,120}\.jar$/;
@@ -73,7 +74,7 @@ function writeVelocityConfig() {
   const first = servers.some((s) => s.name === 'lobby') ? 'lobby' : servers[0].name;
   const block = ['[servers]', ...servers.map((s) => `${s.name} = "127.0.0.1:${s.port}"`), `try = ["${first}"]`, '', ''].join('\n');
   let text = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-  text = text.replace(/^bind\s*=.*$/m, `bind = "0.0.0.0:${SERVER_PORT}"`);
+  text = text.replace(/^bind\s*=.*$/m, `bind = "0.0.0.0:${VELOCITY_PORT}"`);
   // 次の見出し行 ([...]) の直前まで。try の配列の行は見出しとみなさない
   const section = /^\[servers\][^\n]*\n(?:(?!\[[A-Za-z-]+\]\s*$)[^\n]*(?:\n|$))*/m;
   text = section.test(text) ? text.replace(section, () => block) : `${text}\n${block}`;
@@ -205,7 +206,7 @@ function addServer({ name, gamemode, memory }) {
   if (!GAMEMODES.includes(gamemode)) throw fail('ゲームモードが不正です');
   if (!Number.isInteger(memory) || memory < 512 || memory > 32768) throw fail('メモリは512〜32768MBです');
   const s = { name, gamemode, memory, port: Math.max(25565, ...servers.map((x) => x.port)) + 1 };
-  if (s.port === SERVER_PORT) s.port += 1;
+  while (s.port === SERVER_PORT || s.port === VELOCITY_PORT) s.port += 1;
   setupBackend(s);
   servers.push(s);
   saveState();
@@ -485,7 +486,7 @@ if (PANEL_ON) {
       res.end(JSON.stringify({ error: e.status ? e.message : '内部エラーです。コンソールを確認してください' }));
     });
   }).on('error', (e) => log(`管理画面を開けません: ${e.message}`))
-    .listen(PANEL_PORT, env.PANEL_BIND || '0.0.0.0', () => log(`管理画面: ポート ${PANEL_PORT}`));
+    .listen(SERVER_PORT, env.PANEL_BIND || '0.0.0.0', () => log(`管理画面: ポート ${SERVER_PORT} / Minecraft(Java版): 内部ポート ${VELOCITY_PORT}`));
 } else {
   log('PANEL_PASSWORD が12文字未満なので、管理画面は起動しません');
 }

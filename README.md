@@ -12,11 +12,11 @@ Minecraft Network Egg (Pterodactyl)
 3. 変数 `EULA` を true にする (https://aka.ms/MinecraftEULA に同意する場合)
 4. playit でエージェントのシークレットキーを作り、`PLAYIT_SECRET` に入れる
    (https://playit.gg/account/setup/wizard/new-account/docker/docker-name)
-5. 変数 `PANEL_PASSWORD` (12文字以上) を入れ、追加の割り当てに `PANEL_PORT` (初期値 8080) を登録する
+5. 変数 `PANEL_PASSWORD` (12文字以上) を入れる。管理画面は自動で割り当てられたポートで開くので、追加の割り当ては不要
 6. 起動する。初回は時間がかかる。`[egg] READY` が出れば起動完了
 
 ## Web管理画面
-`http://割り当てIP:8080` を開いてログインします。起動・停止・再起動、サーバーの追加と削除、
+`http://サーバー機のIP:割り当てポート` を開いてログインします。起動・停止・再起動、サーバーの追加と削除、
 サーバーごとのプラグイン追加 (jar アップロード / Modrinth 検索)、ログ表示、コマンド送信ができます。
 
 - 通信は暗号化されない HTTP です。割り当てIPは自宅内 (LAN) か Tailscale のIPにし、ポート開放や playit で公開しないでください
@@ -26,6 +26,9 @@ Minecraft Network Egg (Pterodactyl)
 - サーバーを削除した場合は velocity を再起動してください
 - 削除したサーバーのファイルは `trash/` に残ります
 - 起動中のメモリ割り当ての合計がパネルの上限を超える起動は拒否します
+
+`PANEL_PASSWORD` が空の場合は、Java版が割り当てポートで待ち受けます (playit の転送先もそのポート)。
+自宅内から Java版を直接つなぎたい場合は、25565 の割り当てを追加します。
 
 ## ロビーのポータル
 Advanced Portals がロビーに自動で入ります。ゲーム内で一度だけ作ってください。
@@ -42,7 +45,7 @@ Advanced Portals がロビーに自動で入ります。ゲーム内で一度だ
 ## playit のトンネル
 | 種類 | 転送先 |
 |---|---|
-| Minecraft Java | 127.0.0.1 : サーバーの割り当てポート |
+| Minecraft Java | 127.0.0.1 : 25565 |
 | Minecraft Bedrock (NetherNet) | 127.0.0.1 : 19132 |
 
 NetherNet は「Configuration help」→ Geyser の内容を

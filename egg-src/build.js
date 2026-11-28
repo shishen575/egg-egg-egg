@@ -44,8 +44,6 @@ const egg = {
     variable('管理画面ユーザー名', 'PANEL_USER', 'admin', 'required|string|max:32', ''),
     variable('管理画面パスワード', 'PANEL_PASSWORD', '', 'nullable|string|min:12|max:128',
       '12文字以上。空なら管理画面は起動しない'),
-    variable('管理画面ポート', 'PANEL_PORT', '8080', 'required|integer|min:1024|max:65535',
-      '追加の割り当てに同じ番号を登録する。インターネットに公開しないこと'),
     variable('playit シークレットキー', 'PLAYIT_SECRET', '', 'nullable|string|alpha_num|max:128',
       'playit.gg で作ったエージェントのシークレットキー。他人に見せないこと'),
     variable('Paper バージョン', 'MC_VERSION', '26.3', 'required|string|max:20', '変更後は再インストール'),
