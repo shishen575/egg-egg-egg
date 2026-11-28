@@ -15,8 +15,8 @@ const SERVER_MEMORY = Number(env.SERVER_MEMORY) || 0; // 0 は上限なし
 const PANEL_USER = env.PANEL_USER || 'admin';
 const PANEL_PASSWORD = env.PANEL_PASSWORD || '';
 const PANEL_ON = PANEL_PASSWORD.length >= 12;
-// 管理画面は割り当てポートで開く。その場合 Minecraft はコンテナ内の別ポートで待ち受ける (playit はここに接続する)
-const VELOCITY_PORT = !PANEL_ON ? SERVER_PORT : SERVER_PORT === 25565 ? 25564 : 25565;
+// 管理画面は割り当てポートで開く。Java版と統合版のポートは管理画面で変更できる (ports.json に保存)
+const DEFAULT_VELOCITY_PORT = !PANEL_ON ? SERVER_PORT : SERVER_PORT === 25565 ? 25564 : 25565;
 const GAMEMODES = ['survival', 'creative', 'adventure'];
 const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
 const JAR_RE = /^[A-Za-z0-9][A-Za-z0-9._+() -]{0,120}\.jar$/;
@@ -50,6 +50,46 @@ fs.mkdirSync(p('velocity', 'plugins'), { recursive: true });
 writeNew(p('velocity', 'forwarding.secret'), crypto.randomBytes(24).toString('hex'));
 const SECRET = fs.readFileSync(p('velocity', 'forwarding.secret'), 'utf8').trim();
 
+const PORTS_FILE = p('ports.json');
+let ports = exists(PORTS_FILE) ? JSON.parse(fs.readFileSync(PORTS_FILE, 'utf8')) : {};
+const velocityPort = () => ports.velocity || DEFAULT_VELOCITY_PORT;
+const geyserPort = () => ports.geyser || 19132;
+
+function setPorts(body) {
+  const next = [
+    { key: 'velocity', port: Number(body.velocity) },
+    { key: 'geyser', port: Number(body.geyser) },
+    ...servers.map((s) => ({ key: s.name, port: Number(body.servers?.[s.name] ?? s.port) })),
+  ];
+  const used = new Set(PANEL_ON ? [SERVER_PORT] : []);
+  for (const { key, port } of next) {
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw fail(`${key}: ポートは 1024〜65535 の数字にしてください`);
+    if (used.has(port)) throw fail(`${key}: ポート ${port} は管理画面か他のサーバーと重複しています`);
+    used.add(port);
+  }
+  ports = { velocity: next[0].port, geyser: next[1].port };
+  fs.writeFileSync(PORTS_FILE, JSON.stringify(ports, null, 2));
+  for (const s of servers) s.port = next.find((n) => n.key === s.name).port;
+  saveState();
+  velocityStale = true;
+  return { note: '保存しました。ポートを変えたサーバーと velocity を再起動してください' };
+}
+
+// 管理画面でポートを指定した場合は、Geyser の設定の bedrock: にも反映する (設定は初回起動で作られる)
+function setGeyserPort() {
+  const file = p('velocity', 'plugins', 'Geyser-Velocity', 'config.yml');
+  if (!ports.geyser) return;
+  if (!exists(file)) return log('Geyser の設定がまだありません。起動後に velocity を再起動するとポートが反映されます');
+  let section = '';
+  const text = fs.readFileSync(file, 'utf8').split('\n').map((line) => {
+    const top = /^([A-Za-z][\w-]*):/.exec(line);
+    if (top) section = top[1];
+    if (section !== 'bedrock') return line;
+    return line.replace(/^(\s+port:\s*)\d+/, `$1${ports.geyser}`).replace(/^(\s+clone-remote-port:\s*)true/, '$1false');
+  }).join('\n');
+  fs.writeFileSync(file, text);
+}
+
 function setupBackend(s) {
   fs.mkdirSync(p(s.name, 'config'), { recursive: true });
   fs.mkdirSync(p(s.name, 'plugins'), { recursive: true });
@@ -59,6 +99,8 @@ function setupBackend(s) {
     'server-ip=127.0.0.1', `server-port=${s.port}`, 'online-mode=false', 'enforce-secure-profile=false',
     `gamemode=${s.gamemode}`, `force-gamemode=${s.gamemode !== 'survival'}`, `motd=${s.name}`, '',
   ].join('\n'));
+  const props = p(s.name, 'server.properties');
+  fs.writeFileSync(props, fs.readFileSync(props, 'utf8').replace(/^server-port=.*$/m, `server-port=${s.port}`));
   writeNew(p(s.name, 'config', 'paper-global.yml'),
     `proxies:\n  velocity:\n    enabled: true\n    online-mode: true\n    secret: '${SECRET}'\n`);
 }
@@ -74,7 +116,7 @@ function writeVelocityConfig() {
   const first = servers.some((s) => s.name === 'lobby') ? 'lobby' : servers[0].name;
   const block = ['[servers]', ...servers.map((s) => `${s.name} = "127.0.0.1:${s.port}"`), `try = ["${first}"]`, '', ''].join('\n');
   let text = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
-  text = text.replace(/^bind\s*=.*$/m, `bind = "0.0.0.0:${VELOCITY_PORT}"`);
+  text = text.replace(/^bind\s*=.*$/m, `bind = "0.0.0.0:${velocityPort()}"`);
   // 次の見出し行 ([...]) の直前まで。try の配列の行は見出しとみなさない
   const section = /^\[servers\][^\n]*\n(?:(?!\[[A-Za-z-]+\]\s*$)[^\n]*(?:\n|$))*/m;
   text = section.test(text) ? text.replace(section, () => block) : `${text}\n${block}`;
@@ -109,7 +151,7 @@ function start(name) {
   if (SERVER_MEMORY && usedMemory() + memOf(name) > SERVER_MEMORY) {
     throw fail(`メモリが足りません (使用中 ${usedMemory()}MB + ${memOf(name)}MB > 上限 ${SERVER_MEMORY}MB)`);
   }
-  if (name === 'velocity') { writeVelocityConfig(); velocityStale = false; } else setupBackend(servers.find((s) => s.name === name));
+  if (name === 'velocity') { writeVelocityConfig(); setGeyserPort(); velocityStale = false; } else setupBackend(servers.find((s) => s.name === name));
 
   const args = ['-Xms128M', `-Xmx${memOf(name)}M`, '-Dterminal.jline=false', '-Dterminal.ansi=false',
     '-jar', name === 'velocity' ? 'velocity.jar' : 'server.jar'];
@@ -205,8 +247,10 @@ function addServer({ name, gamemode, memory }) {
   if (known(name) || exists(p(name))) throw fail('同じ名前があります');
   if (!GAMEMODES.includes(gamemode)) throw fail('ゲームモードが不正です');
   if (!Number.isInteger(memory) || memory < 512 || memory > 32768) throw fail('メモリは512〜32768MBです');
-  const s = { name, gamemode, memory, port: Math.max(25565, ...servers.map((x) => x.port)) + 1 };
-  while (s.port === SERVER_PORT || s.port === VELOCITY_PORT) s.port += 1;
+  const taken = new Set([SERVER_PORT, velocityPort(), geyserPort(), ...servers.map((x) => x.port)]);
+  let port = Math.max(25565, ...servers.map((x) => x.port)) + 1;
+  while (taken.has(port) || port > 65535) port = port > 65535 ? 25566 : port + 1;
+  const s = { name, gamemode, memory, port };
   setupBackend(s);
   servers.push(s);
   saveState();
@@ -345,8 +389,8 @@ async function installPlugin(name, id) {
 // API の形式は公式の playit-minecraft-plugin (ApiClient / ReqTunnelsCreateV1) に合わせている
 const PLAYIT_API = env.PLAYIT_API || 'https://api.playit.gg'; // 上書きはテスト用
 const WANTED = [
-  { type: 'minecraft-java', label: 'Java版', name: 'mc-java', port: () => VELOCITY_PORT },
-  { type: 'nethernet', label: '統合版 (NetherNet)', name: 'mc-bedrock', port: () => 19132 },
+  { type: 'minecraft-java', label: 'Java版', name: 'mc-java', port: () => velocityPort() },
+  { type: 'nethernet', label: '統合版 (NetherNet)', name: 'mc-bedrock', port: () => geyserPort() },
 ];
 
 async function playitCall(route, body) {
@@ -371,8 +415,8 @@ async function playitCall(route, body) {
 
 async function network() {
   const internal = [
-    { name: 'velocity (Java版の入口)', address: `127.0.0.1:${VELOCITY_PORT}` },
-    { name: 'Geyser (統合版の入口)', address: '127.0.0.1:19132' },
+    { name: 'velocity (Java版の入口)', address: `127.0.0.1:${velocityPort()}` },
+    { name: 'Geyser (統合版の入口)', address: `127.0.0.1:${geyserPort()}` },
     ...servers.map((s) => ({ name: s.name, address: `127.0.0.1:${s.port}` })),
   ];
   try {
@@ -509,6 +553,9 @@ async function handle(req, res) {
         .map((s) => ({ name: s.name, memory: s.memory, gamemode: s.gamemode, status: proc(s.name).status })),
     });
   }
+  if (route === 'GET /api/ports') {
+    return json(200, { panel: PANEL_ON ? SERVER_PORT : null, velocity: velocityPort(), geyser: geyserPort(), servers: servers.map((s) => ({ name: s.name, port: s.port })) });
+  }
   if (route === 'GET /api/network') return json(200, await network());
   if (route === 'GET /api/log') return json(200, { lines: known(q('server')) ? proc(q('server')).lines.slice(-200) : [] });
   if (route === 'GET /api/plugins') return json(200, { plugins: listPlugins(q('server')) });
@@ -542,6 +589,7 @@ async function handle(req, res) {
   const body = await readJson(req);
   const name = String(body.server || '');
   switch (url.pathname) {
+    case '/api/ports': return json(200, setPorts(body));
     case '/api/playit/create': return json(200, await createTunnels());
     case '/api/start': start(name); break;
     case '/api/stop': await stop(name); break;
@@ -579,7 +627,7 @@ if (PANEL_ON) {
       res.end(JSON.stringify({ error: e.status ? e.message : '内部エラーです。コンソールを確認してください' }));
     });
   }).on('error', (e) => log(`管理画面を開けません: ${e.message}`))
-    .listen(SERVER_PORT, env.PANEL_BIND || '0.0.0.0', () => log(`管理画面: ポート ${SERVER_PORT} / Minecraft(Java版): 内部ポート ${VELOCITY_PORT}`));
+    .listen(SERVER_PORT, env.PANEL_BIND || '0.0.0.0', () => log(`管理画面: ポート ${SERVER_PORT} / Minecraft(Java版): ポート ${velocityPort()}`));
 } else {
   log('PANEL_PASSWORD が12文字未満なので、管理画面は起動しません');
 }

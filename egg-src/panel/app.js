@@ -132,6 +132,22 @@ $('createTunnels').onclick = () => {
   });
 };
 
+// ---------- ポート設定 ----------
+async function loadPorts() {
+  const d = await api('/api/ports');
+  $('panelPort').textContent = d.panel ?? '(なし)';
+  const field = (label, key, value) => {
+    const wrap = el('label', `${label} `);
+    wrap.append(el('input', '', { type: 'number', min: 1024, max: 65535, required: true, value, name: key }));
+    return wrap;
+  };
+  $('portFields').replaceChildren(
+    field('Java版 (velocity)', 'velocity', d.velocity),
+    field('統合版 (Geyser)', 'geyser', d.geyser),
+    ...d.servers.map((s) => field(s.name, `server:${s.name}`, s.port)),
+  );
+}
+
 // ---------- ファイル管理 ----------
 let cwd = '';
 let editing = null; // { server, path }
@@ -223,6 +239,7 @@ onSubmit('add', (form) => run('サーバーを追加', async () => {
   closeEditor();
   await loadPlugins();
   await loadFiles();
+  await loadPorts();
   return r.note;
 }));
 
@@ -277,6 +294,18 @@ onSubmit('editor', (form) => run('保存', async () => {
   return '保存しました。反映にはサーバーの再起動が必要な場合があります';
 }));
 
+onSubmit('ports', (form) => run('ポートを保存', async () => {
+  const body = { servers: {} };
+  for (const input of form.querySelectorAll('input')) {
+    if (input.name.startsWith('server:')) body.servers[input.name.slice(7)] = Number(input.value);
+    else body[input.name] = Number(input.value);
+  }
+  const r = await api('/api/ports', body);
+  await loadPorts();
+  await loadNetwork();
+  return r.note;
+}));
+
 $('logout').onclick = async () => { await api('/api/logout', {}).catch(() => {}); showLogin(); };
 
 async function start() {
@@ -284,6 +313,7 @@ async function start() {
   await loadPlugins();
   await loadFiles();
   loadNetwork().catch((e) => say(e.message, true));
+  await loadPorts();
   clearInterval(timer);
   timer = setInterval(() => refresh().catch(() => {}), 3000);
 }
