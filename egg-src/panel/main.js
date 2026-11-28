@@ -342,7 +342,7 @@ async function installPlugin(name, id) {
 }
 
 // ---------- playit の接続先と自動作成 ----------
-// API の形式は公式の playit-agent のソース (packages/api_client) に合わせている
+// API の形式は公式の playit-minecraft-plugin (ApiClient / ReqTunnelsCreateV1) に合わせている
 const PLAYIT_API = env.PLAYIT_API || 'https://api.playit.gg'; // 上書きはテスト用
 const WANTED = [
   { type: 'minecraft-java', label: 'Java版', name: 'mc-java', port: () => VELOCITY_PORT },
@@ -408,7 +408,8 @@ async function createTunnels() {
       if (have.has(w.type)) { results.push(`${w.label}: すでにあります`); continue; }
       try {
         await playitCall('/v1/tunnels/create', {
-          ports: { type: 'tunnel-type', details: w.type },
+          name: w.name,
+          protocol: { type: 'tunnel-type', details: w.type },
           origin: {
             type: 'agent',
             data: {
@@ -416,9 +417,8 @@ async function createTunnels() {
               config: { fields: [{ name: 'local_ip', value: '127.0.0.1' }, { name: 'local_port', value: String(w.port()) }] },
             },
           },
+          endpoint: { type: 'region', details: { region: 'global', port: null } },
           enabled: true,
-          alloc: null,
-          name: w.name,
           firewall_id: null,
         });
         results.push(`${w.label}: 作成しました`);
