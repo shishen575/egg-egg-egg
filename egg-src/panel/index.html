@@ -60,6 +60,19 @@
         <option value="adventure">アドベンチャー</option>
       </select>
       <input name="memory" type="number" min="512" step="256" value="1024" required>MB
+      <select name="world" aria-label="ワールドの種類">
+        <option value="normal">通常の地形</option>
+        <option value="flat">スーパーフラット</option>
+      </select>
+      <select name="difficulty" aria-label="難易度">
+        <option value="peaceful">ピースフル</option>
+        <option value="easy" selected>イージー</option>
+        <option value="normal">ノーマル</option>
+        <option value="hard">ハード</option>
+      </select>
+      <label><input name="structures" type="checkbox" checked> 村などの構造物</label>
+      <label><input name="rescue" type="checkbox"> 地下に落ちたら地上へ戻す (スーパーフラットのみ)</label>
+      <label><input name="comfort" type="checkbox"> ロビー向け設定 (ずっと昼・晴れ、落下ダメージ・モブ・PvPなし、持ち物を保持)</label>
       <button>サーバーを追加</button>
     </form>
   </section>

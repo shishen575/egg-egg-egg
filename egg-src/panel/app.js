@@ -232,7 +232,11 @@ onSubmit('login', async (form) => {
 
 onSubmit('add', (form) => run('サーバーを追加', async () => {
   const name = form.elements.name.value;
-  const r = await api('/api/servers/add', { name, gamemode: form.elements.gamemode.value, memory: Number(form.elements.memory.value) });
+  const f = form.elements;
+  const r = await api('/api/servers/add', {
+    name, gamemode: f.gamemode.value, memory: Number(f.memory.value), world: f.world.value, difficulty: f.difficulty.value,
+    structures: f.structures.checked, rescue: f.rescue.checked, comfort: f.comfort.checked,
+  });
   form.reset();
   selected = name;
   cwd = '';

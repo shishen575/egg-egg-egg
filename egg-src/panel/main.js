@@ -116,12 +116,50 @@ function setupBackend(s) {
   fs.writeFileSync(p(s.name, 'eula.txt'), 'eula=true\n');
   writeNew(p(s.name, 'server.properties'), [
     'server-ip=127.0.0.1', `server-port=${s.port}`, 'online-mode=false', 'enforce-secure-profile=false',
-    `gamemode=${s.gamemode}`, `force-gamemode=${s.gamemode !== 'survival'}`, `motd=${s.name}`, 'white-list=false', '',
+    `gamemode=${s.gamemode}`, `force-gamemode=${s.gamemode !== 'survival'}`, `motd=${s.name}`, 'white-list=false',
+    // 追加時に選んだ作成オプション (最初の server.properties にだけ書く)
+    ...(s.world === 'flat' ? ['level-type=minecraft:flat'] : []),
+    ...(s.structures === false ? ['generate-structures=false'] : []),
+    ...(s.difficulty ? [`difficulty=${s.difficulty}`] : []),
+    '',
   ].join('\n'));
+  if (s.rescue) writeRescuePack(s.name);
   const props = p(s.name, 'server.properties');
   fs.writeFileSync(props, fs.readFileSync(props, 'utf8').replace(/^server-port=.*$/m, `server-port=${s.port}`));
   writeNew(p(s.name, 'config', 'paper-global.yml'),
     `proxies:\n  velocity:\n    enabled: true\n    online-mode: true\n    secret: '${SECRET}'\n`);
+}
+
+// スーパーフラットで地面 (y=-61 以下) に入った人を地上へ戻すデータパック
+function writeRescuePack(name) {
+  const base = p(name, 'world', 'datapacks', 'egg-lobby');
+  fs.mkdirSync(path.join(base, 'data', 'egg', 'function'), { recursive: true });
+  fs.mkdirSync(path.join(base, 'data', 'minecraft', 'tags', 'function'), { recursive: true });
+  writeNew(path.join(base, 'pack.mcmeta'), JSON.stringify({ pack: { description: 'lobby rescue', min_format: 121, max_format: 999 } }));
+  writeNew(path.join(base, 'data', 'egg', 'function', 'rescue.mcfunction'),
+    'execute as @a at @s positioned ~ -62 ~ if entity @s[dx=0,dy=-30,dz=0] run tp @s 0.5 -60 0.5\n');
+  writeNew(path.join(base, 'data', 'minecraft', 'tags', 'function', 'tick.json'), JSON.stringify({ values: ['egg:rescue'] }));
+}
+
+// 追加したサーバーの初回起動後に、コマンドでしかできない設定を入れる
+const INIT_DELAY = 5000; // Done 直後のコマンドは失敗することがあるので少し待つ
+function initWorld(name) {
+  const s = servers.find((x) => x.name === name);
+  if (!s?.init) return;
+  setTimeout(() => {
+    if (!running(name)) return;
+    const commands = [
+      // スポーン周辺が未読み込みだと地下に出ることがあるので常時読み込みにする
+      ...(s.world === 'flat' ? ['forceload add -16 -16 16 16', 'setworldspawn 0 -60 0'] : []),
+      ...(s.comfort ? [
+        'gamerule advance_time false', 'gamerule advance_weather false', 'time set noon', 'weather clear',
+        'gamerule fall_damage false', 'gamerule spawn_mobs false', 'gamerule pvp false', 'gamerule keep_inventory true',
+      ] : []),
+    ];
+    commands.forEach((c) => send(name, c));
+    delete s.init;
+    saveState();
+  }, INIT_DELAY);
 }
 
 // velocity.toml の [servers] と bind だけを書き換える
@@ -192,6 +230,7 @@ function start(name) {
       if (line.includes('Done (') && state.status === 'starting') {
         state.status = 'running';
         if (name === 'velocity' && !announced) { announced = true; log('READY'); }
+        if (name !== 'velocity') initWorld(name);
       }
     });
   }
@@ -262,17 +301,24 @@ readline.createInterface({ input: process.stdin }).on('line', (input) => {
 });
 
 // ---------- サーバー追加・削除、プラグイン ----------
-function addServer({ name, gamemode, memory }) {
+function addServer({ name, gamemode, memory, world = 'normal', difficulty = 'easy', structures = true, rescue = false, comfort = false }) {
   name = String(name || '');
   memory = Number(memory);
   if (!NAME_RE.test(name) || RESERVED.includes(name)) throw fail('名前は英小文字で始まる20文字以内 (英小文字・数字・-) にしてください');
   if (known(name) || exists(p(name))) throw fail('同じ名前があります');
   if (!GAMEMODES.includes(gamemode)) throw fail('ゲームモードが不正です');
+  if (!['normal', 'flat'].includes(world)) throw fail('ワールドの種類が不正です');
+  if (!['peaceful', 'easy', 'normal', 'hard'].includes(difficulty)) throw fail('難易度が不正です');
   if (!Number.isInteger(memory) || memory < 512 || memory > 32768) throw fail('メモリは512〜32768MBです');
   const taken = new Set([SERVER_PORT, velocityPort(), geyserPort(), ...servers.map((x) => x.port)]);
   let port = Math.max(25565, ...servers.map((x) => x.port)) + 1;
   while (taken.has(port) || port > 65535) port = port > 65535 ? 25566 : port + 1;
-  const s = { name, gamemode, memory, port };
+  const flat = world === 'flat';
+  const s = {
+    name, gamemode, memory, port, world, difficulty,
+    structures: Boolean(structures), rescue: flat && Boolean(rescue), comfort: Boolean(comfort),
+  };
+  if (flat || s.comfort) s.init = true;
   setupBackend(s);
   servers.push(s);
   saveState();
