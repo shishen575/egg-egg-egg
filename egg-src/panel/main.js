@@ -116,7 +116,7 @@ function setupBackend(s) {
   fs.writeFileSync(p(s.name, 'eula.txt'), 'eula=true\n');
   writeNew(p(s.name, 'server.properties'), [
     'server-ip=127.0.0.1', `server-port=${s.port}`, 'online-mode=false', 'enforce-secure-profile=false',
-    `gamemode=${s.gamemode}`, `force-gamemode=${s.gamemode !== 'survival'}`, `motd=${s.name}`, '',
+    `gamemode=${s.gamemode}`, `force-gamemode=${s.gamemode !== 'survival'}`, `motd=${s.name}`, 'white-list=false', '',
   ].join('\n'));
   const props = p(s.name, 'server.properties');
   fs.writeFileSync(props, fs.readFileSync(props, 'utf8').replace(/^server-port=.*$/m, `server-port=${s.port}`));
