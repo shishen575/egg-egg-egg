@@ -67,12 +67,31 @@ function setPorts(body) {
     if (used.has(port)) throw fail(`${key}: ポート ${port} は管理画面か他のサーバーと重複しています`);
     used.add(port);
   }
+  // Geyser は未指定からの初回指定でも設定の書き換えが必要なので、保存値と比べる
+  const proxyChanged = next[0].port !== velocityPort() || next[1].port !== ports.geyser;
+  const changed = servers.filter((s) => s.port !== next.find((n) => n.key === s.name).port);
   ports = { velocity: next[0].port, geyser: next[1].port };
   fs.writeFileSync(PORTS_FILE, JSON.stringify(ports, null, 2));
   for (const s of servers) s.port = next.find((n) => n.key === s.name).port;
   saveState();
-  velocityStale = true;
-  return { note: '保存しました。ポートを変えたサーバーと velocity を再起動してください' };
+  writeVelocityConfig();
+  return { note: syncPorts(changed.map((s) => s.name), proxyChanged) };
+}
+
+// ポートを変えたら、動いているサーバーを自動で再起動して食い違いを残さない
+function syncPorts(changed, proxyChanged) {
+  const restart = changed.filter(running);
+  if (proxyChanged && running('velocity')) restart.push('velocity');
+  const reload = !proxyChanged && changed.length > 0 && running('velocity');
+  // 停止には時間がかかるので、応答を返してから裏で進める
+  (async () => {
+    for (const name of restart) {
+      try { await stop(name); start(name); } catch (e) { log(`${name} を再起動できません: ${e.message}`); }
+    }
+    if (reload) send('velocity', 'velocity reload');
+  })().catch((e) => log(`ポートの反映に失敗しました: ${e.message}`));
+  if (restart.length) return `保存しました。自動で再起動して反映します: ${restart.join(', ')}`;
+  return reload ? '保存して velocity に反映しました' : '保存しました';
 }
 
 // 管理画面でポートを指定した場合は、Geyser の設定の bedrock: にも反映する (設定は初回起動で作られる)
@@ -128,6 +147,7 @@ const procs = new Map(); // name -> { child, status, lines }
 let velocityStale = false;
 let shuttingDown = false;
 let announced = false;
+let bedrockJoin = null; // Geyser が外部シグナリングに登録したときの接続先
 
 const proc = (name) => {
   if (!procs.has(name)) procs.set(name, { child: null, status: 'stopped', lines: [] });
@@ -136,6 +156,8 @@ const proc = (name) => {
 function record(name, line) {
   console.log(`[${name}] ${line}`);
   const { lines } = proc(name);
+  const join = name === 'velocity' && /Players can join at https:\/\/([A-Za-z0-9.-]+):(\d+)/.exec(line);
+  if (join) bedrockJoin = { host: join[1], port: join[2] };
   lines.push(line);
   if (lines.length > 500) lines.shift();
 }
@@ -425,12 +447,20 @@ async function network() {
       const conf = Object.fromEntries((t.agent_config?.fields || []).map((f) => [f.name, f.value]));
       const want = WANTED.find((w) => w.type === t.tunnel_type);
       const wrong = want && conf.local_port && Number(conf.local_port) !== want.port();
+      // NetherNet の display_address は内部の UDP 通信用ポートなので、参加者向けに置き換える
+      let address = t.display_address;
+      let note = '';
+      if (t.tunnel_type === 'nethernet') {
+        const host = String(address).replace(/:\d+$/, '');
+        if (bedrockJoin?.host === host) address = `${host}:${bedrockJoin.port}`;
+        else { address = host; note = 'ポート番号は playit のトンネル画面で確認してください'; }
+      }
       return {
         name: t.name,
         type: t.tunnel_type_display,
-        address: t.display_address,
+        address,
         local: conf.local_port ? `${conf.local_ip || '127.0.0.1'}:${conf.local_port}` : '',
-        warning: t.disabled_reason || (wrong ? `転送先のポートを ${want.port()} にしてください` : ''),
+        warning: t.disabled_reason || (wrong ? `転送先のポートを ${want.port()} にしてください` : note),
       };
     });
     const pending = (data.pending || []).map((t) => `${t.name}: ${t.status_msg}`);
