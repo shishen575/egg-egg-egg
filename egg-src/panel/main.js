@@ -146,7 +146,9 @@ function writeRescuePack(name) {
 }
 
 // 右クリックでサーバー移動の画面を開く MENU アイテム。持っていない人には配り直し、落とした分は消す
-const MENU_ITEM = 'carrot_on_a_stick[custom_data~{egg_menu:1b}]';
+const propsOf = (name) => (exists(p(name, 'server.properties')) ? fs.readFileSync(p(name, 'server.properties'), 'utf8') : '');
+const levelOf = (name) => /^level-name=([\w .-]+?)\s*$/m.exec(propsOf(name))?.[1] || 'world';
+const MENU_ITEM ='carrot_on_a_stick[custom_data~{egg_menu:1b}]';
 const MENU_LABELS = { lobby: 'ロビー', survival: 'サバイバル', creative: 'クリエイティブ' };
 const MENU_COMMANDS = [
   [/^EconomyShopGUI/i, 'ショップ', 'economyshopgui:shop'],
@@ -156,8 +158,7 @@ const MENU_COMMANDS = [
   [/^mcMMO/i, 'スキル', 'mcstats'],
 ];
 function writeMenuPack(name) {
-  const props = p(name, 'server.properties');
-  const level = (exists(props) && /^level-name=([\w .-]+?)\s*$/m.exec(fs.readFileSync(props, 'utf8'))?.[1]) || 'world';
+  const level = levelOf(name);
   const base = p(name, level, 'datapacks', 'egg-menu');
   const others = servers.map((s) => s.name).filter((n) => n !== name)
     .sort((a, b) => (b === 'lobby') - (a === 'lobby'));
@@ -214,6 +215,48 @@ function refreshMenus(except) {
     send(s.name, 'minecraft:reload');
   }
 }
+
+// ---------- BlueMap の地図 ----------
+// BlueMap を入れたサーバーの地図ページに、ほかのサーバーの地上も並べる
+let mapsStale = false;
+function syncMaps() {
+  const host = servers.find((s) => exists(p(s.name, 'plugins', 'BlueMap', 'maps'))
+    && fs.readdirSync(p(s.name, 'plugins')).some((f) => /^bluemap.*\.jar$/i.test(f)));
+  if (!host) return;
+  const dir = p(host.name, 'plugins', 'BlueMap', 'maps');
+  const maps = fs.readdirSync(dir).filter((f) => f.endsWith('.conf')).map((f) => {
+    const text = fs.readFileSync(path.join(dir, f), 'utf8');
+    return { f, text, server: /^world:\s*"\.\.\/([^/"]+)\//m.exec(text)?.[1] }; // server は別サーバーを指す地図だけ
+  });
+  // 削除されたサーバーの地図は外す (設定は残しておく)
+  for (const m of maps) {
+    if (!m.server || servers.some((s) => s.name === m.server)) continue;
+    fs.renameSync(path.join(dir, m.f), path.join(dir, `${m.f}.removed`));
+    mapsStale = true;
+  }
+  // 自分のサーバーの地上の地図をひな形にする
+  const base = maps.find((m) => !m.server && /^world:/m.test(m.text) && /^dimension:\s*"minecraft:overworld"/m.test(m.text));
+  servers.forEach((s, i) => {
+    const file = path.join(dir, `${s.name}.conf`);
+    if (!base || s === host || maps.some((m) => m.server === s.name) || exists(file)) return;
+    const level = levelOf(s.name);
+    // ワールドが作られる前に追加すると BlueMap がエラーになる
+    if (!exists(p(s.name, level, 'dimensions', 'minecraft', 'overworld', 'region'))) return;
+    const set = (text, key, value) => text.replace(new RegExp(`^${key}:.*$`, 'm'), () => `${key}: ${value}`);
+    let text = set(base.text, 'world', JSON.stringify(`../${s.name}/${level}`));
+    text = set(text, 'name', JSON.stringify(MENU_LABELS[s.name] || s.name));
+    text = set(text, 'sorting', (i + 1) * 10);
+    // スーパーフラットは地面が低いので、洞窟を隠す処理を切る
+    if (/^level-type=.*flat/m.test(propsOf(s.name))) text = set(text, 'remove-caves-below-y', -10000);
+    fs.writeFileSync(file, text);
+    mapsStale = true;
+  });
+  if (!mapsStale) return;
+  const { status } = proc(host.name);
+  if (status === 'running') send(host.name, 'bluemap reload');
+  if (status !== 'starting') mapsStale = false; // 停止中は次の起動で読み込まれる
+}
+const trySyncMaps = () => { try { syncMaps(); } catch (e) { log(`地図の更新に失敗しました: ${e.message}`); } };
 
 // ---------- OP・BAN の同期 ----------
 // どれかのサーバーでの追加・解除を全サーバーに広げる。
@@ -857,7 +900,7 @@ saveState();
 writeVelocityConfig();
 startAll();
 startPlayit();
-setInterval(trySyncAccess, Number(env.ACCESS_SYNC_MS) || 5000).unref();
+setInterval(() => { trySyncAccess(); trySyncMaps(); }, Number(env.ACCESS_SYNC_MS) || 5000).unref();
 
 if (PANEL_ON) {
   http.createServer((req, res) => {
