@@ -44,6 +44,9 @@ let servers = exists(STATE) ? JSON.parse(fs.readFileSync(STATE, 'utf8')) : [
   { name: 'creative', port: 25568, memory: mem(env.CREATIVE_MEMORY, 2048), gamemode: 'creative' },
 ];
 const VELOCITY_MEMORY = mem(env.VELOCITY_MEMORY, 768);
+const JAVA_CPUS = Number(env.JAVA_CPUS) || 2; // 各 Java が使うつもりになる CPU 数
+const START_GAP = Number(env.START_GAP ?? 3000);
+const START_TIMEOUT = 180000;
 const saveState = () => fs.writeFileSync(STATE, JSON.stringify(servers, null, 2));
 
 fs.mkdirSync(p('velocity', 'plugins'), { recursive: true });
@@ -86,7 +89,7 @@ function syncPorts(changed, proxyChanged) {
   // 停止には時間がかかるので、応答を返してから裏で進める
   (async () => {
     for (const name of restart) {
-      try { await stop(name); start(name); } catch (e) { log(`${name} を再起動できません: ${e.message}`); }
+      try { await stop(name); start(name); await settled(name); } catch (e) { log(`${name} を再起動できません: ${e.message}`); }
     }
     if (reload) send('velocity', 'velocity reload');
   })().catch((e) => log(`ポートの反映に失敗しました: ${e.message}`));
@@ -126,6 +129,7 @@ function setupBackend(s) {
   if (s.rescue) writeRescuePack(s.name);
   const props = p(s.name, 'server.properties');
   fs.writeFileSync(props, fs.readFileSync(props, 'utf8').replace(/^server-port=.*$/m, `server-port=${s.port}`));
+  writeMenuPack(s.name);
   writeNew(p(s.name, 'config', 'paper-global.yml'),
     `proxies:\n  velocity:\n    enabled: true\n    online-mode: true\n    secret: '${SECRET}'\n`);
 }
@@ -139,6 +143,58 @@ function writeRescuePack(name) {
   writeNew(path.join(base, 'data', 'egg', 'function', 'rescue.mcfunction'),
     'execute as @a at @s positioned ~ -62 ~ if entity @s[dx=0,dy=-30,dz=0] run tp @s 0.5 -60 0.5\n');
   writeNew(path.join(base, 'data', 'minecraft', 'tags', 'function', 'tick.json'), JSON.stringify({ values: ['egg:rescue'] }));
+}
+
+// 右クリックでサーバー移動の画面を開く MENU アイテム。持っていない人には配り直し、落とした分は消す
+const MENU_ITEM = 'carrot_on_a_stick[custom_data~{egg_menu:1b}]';
+const MENU_LABELS = { lobby: 'ロビー', survival: 'サバイバル', creative: 'クリエイティブ' };
+function writeMenuPack(name) {
+  const props = p(name, 'server.properties');
+  const level = (exists(props) && /^level-name=([\w .-]+?)\s*$/m.exec(fs.readFileSync(props, 'utf8'))?.[1]) || 'world';
+  const base = p(name, level, 'datapacks', 'egg-menu');
+  const others = servers.map((s) => s.name).filter((n) => n !== name)
+    .sort((a, b) => (b === 'lobby') - (a === 'lobby'));
+  const actions = others.map((n) => ({ label: MENU_LABELS[n] || n, action: { type: 'run_command', command: `server ${n}` } }));
+  // 移動先がないときは画面を出さない (ボタンが0個の画面は読み込めない)
+  const open = actions.length
+    ? `dialog show @s ${JSON.stringify({ type: 'minecraft:multi_action', title: 'MENU', actions, columns: 1 })}`
+    : 'tellraw @s "移動できるサーバーがありません"';
+  const missing = ['container.*', 'weapon.offhand', 'player.cursor', 'player.crafting.*']
+    .map((slot) => `unless items entity @s ${slot} ${MENU_ITEM}`).join(' ');
+  const files = {
+    'pack.mcmeta': JSON.stringify({ pack: { description: 'server menu', min_format: 121, max_format: 999 } }),
+    'data/minecraft/tags/function/load.json': JSON.stringify({ values: ['egg_menu:load'] }),
+    'data/minecraft/tags/function/tick.json': JSON.stringify({ values: ['egg_menu:tick'] }),
+    'data/egg_menu/function/load.mcfunction': 'scoreboard objectives add egg_menu_use minecraft.used:minecraft.carrot_on_a_stick\n',
+    'data/egg_menu/function/tick.mcfunction': [
+      `execute as @a[scores={egg_menu_use=1..}] if items entity @s weapon.* ${MENU_ITEM} run function egg_menu:open`,
+      'scoreboard players set @a egg_menu_use 0',
+      'kill @e[type=item,nbt={Item:{components:{"minecraft:custom_data":{egg_menu:1b}}}}]',
+      `execute as @a ${missing} run function egg_menu:give`,
+      '',
+    ].join('\n'),
+    'data/egg_menu/function/give.mcfunction': [
+      // 右端が空いていればそこへ、埋まっていれば空きスロットへ (持ち物は上書きしない)
+      'execute unless items entity @s hotbar.8 * run return run item replace entity @s hotbar.8 with carrot_on_a_stick[item_name="MENU",item_model="minecraft:compass",custom_data={egg_menu:1b}]',
+      'give @s carrot_on_a_stick[item_name="MENU",item_model="minecraft:compass",custom_data={egg_menu:1b}]',
+      '',
+    ].join('\n'),
+    'data/egg_menu/function/open.mcfunction': `${open}\n`,
+  };
+  for (const [rel, text] of Object.entries(files)) {
+    const file = path.join(base, ...rel.split('/'));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  }
+}
+
+// サーバーの増減を、起動中の各サーバーの MENU に反映する
+function refreshMenus(except) {
+  for (const s of servers) {
+    if (s.name === except || !running(s.name)) continue;
+    writeMenuPack(s.name);
+    send(s.name, 'minecraft:reload');
+  }
 }
 
 // 追加したサーバーの初回起動後に、コマンドでしかできない設定を入れる
@@ -213,7 +269,8 @@ function start(name) {
   }
   if (name === 'velocity') { writeVelocityConfig(); setGeyserPort(); velocityStale = false; } else setupBackend(servers.find((s) => s.name === name));
 
-  const args = ['-Xms128M', `-Xmx${memOf(name)}M`, '-Dterminal.jline=false', '-Dterminal.ansi=false',
+  // 全部が1つのコンテナなので、CPU数に比例して増えるスレッドを抑える (上限に当たると起動できない)
+  const args = ['-Xms128M', `-Xmx${memOf(name)}M`, `-XX:ActiveProcessorCount=${JAVA_CPUS}`, '-Dterminal.jline=false', '-Dterminal.ansi=false',
     '-jar', name === 'velocity' ? 'velocity.jar' : 'server.jar'];
   if (name !== 'velocity') args.push('--nogui');
   const bin = env.JAVA_BIN || 'java';
@@ -244,6 +301,28 @@ function start(name) {
   };
   child.on('error', (e) => done(e.message));
   child.on('close', (code) => done(`code ${code}`));
+}
+
+// 起動が終わる (または失敗して終了する) まで待つ
+async function settled(name) {
+  const until = Date.now() + START_TIMEOUT;
+  while (proc(name).status === 'starting' && Date.now() < until && !shuttingDown) {
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
+// 一斉に起動すると負荷が重なるので、ロビーから1つずつ起動し、velocity は最後にする
+async function startAll() {
+  const order = [...servers.map((s) => s.name).sort((a, b) => (b === 'lobby') - (a === 'lobby')), 'velocity'];
+  for (const name of order) {
+    if (shuttingDown) return;
+    if (running(name) || !known(name)) continue; // 待っている間に画面から操作されたもの
+    try {
+      start(name);
+      await settled(name);
+      await new Promise((r) => setTimeout(r, START_GAP));
+    } catch (e) { log(`${name}: ${e.message}`); }
+  }
 }
 
 function send(name, command) {
@@ -325,6 +404,7 @@ function addServer({ name, gamemode, memory, world = 'normal', difficulty = 'eas
   writeVelocityConfig();
   // 切断なしで Velocity に登録し、ロビーから移動できるようにする
   if (running('velocity')) send('velocity', 'velocity reload');
+  refreshMenus(name);
   try {
     start(name);
   } catch (e) {
@@ -395,6 +475,7 @@ function removeServer(name) {
   saveState();
   writeVelocityConfig();
   velocityStale = true;
+  refreshMenus();
 }
 
 const pluginDir = (name) => {
@@ -689,9 +770,7 @@ async function handle(req, res) {
 servers.forEach(setupBackend);
 saveState();
 writeVelocityConfig();
-for (const name of [...servers.map((s) => s.name), 'velocity']) {
-  try { start(name); } catch (e) { log(`${name}: ${e.message}`); }
-}
+startAll();
 startPlayit();
 
 if (PANEL_ON) {
