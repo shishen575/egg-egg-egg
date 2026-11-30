@@ -148,13 +148,27 @@ function writeRescuePack(name) {
 // 右クリックでサーバー移動の画面を開く MENU アイテム。持っていない人には配り直し、落とした分は消す
 const MENU_ITEM = 'carrot_on_a_stick[custom_data~{egg_menu:1b}]';
 const MENU_LABELS = { lobby: 'ロビー', survival: 'サバイバル', creative: 'クリエイティブ' };
+const MENU_COMMANDS = [
+  [/^EconomyShopGUI/i, 'ショップ', 'economyshopgui:shop'],
+  [/^EconomyShopGUI/i, 'まとめて売る', 'sellgui'],
+  [/^iConomy/i, '残高', 'money'],
+  [/^Jobs/i, '職業', 'jobs browse'],
+  [/^mcMMO/i, 'スキル', 'mcstats'],
+];
 function writeMenuPack(name) {
   const props = p(name, 'server.properties');
   const level = (exists(props) && /^level-name=([\w .-]+?)\s*$/m.exec(fs.readFileSync(props, 'utf8'))?.[1]) || 'world';
   const base = p(name, level, 'datapacks', 'egg-menu');
   const others = servers.map((s) => s.name).filter((n) => n !== name)
     .sort((a, b) => (b === 'lobby') - (a === 'lobby'));
-  const actions = others.map((n) => ({ label: MENU_LABELS[n] || n, action: { type: 'run_command', command: `server ${n}` } }));
+  const button = (label, command) => ({ label, action: { type: 'run_command', command } });
+  // そのサーバーに入っているプラグインの分だけ、機能のボタンを出す
+  const dir = p(name, 'plugins');
+  const jars = exists(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.jar')) : [];
+  const actions = [
+    ...MENU_COMMANDS.filter(([jar]) => jars.some((f) => jar.test(f))).map(([, label, command]) => button(label, command)),
+    ...others.map((n) => button(MENU_LABELS[n] || n, `server ${n}`)),
+  ];
   // 移動先がないときは画面を出さない (ボタンが0個の画面は読み込めない)
   const open = actions.length
     ? `dialog show @s ${JSON.stringify({ type: 'minecraft:multi_action', title: 'MENU', actions, columns: 1 })}`
@@ -165,8 +179,12 @@ function writeMenuPack(name) {
     'pack.mcmeta': JSON.stringify({ pack: { description: 'server menu', min_format: 121, max_format: 999 } }),
     'data/minecraft/tags/function/load.json': JSON.stringify({ values: ['egg_menu:load'] }),
     'data/minecraft/tags/function/tick.json': JSON.stringify({ values: ['egg_menu:tick'] }),
-    'data/egg_menu/function/load.mcfunction': 'scoreboard objectives add egg_menu_use minecraft.used:minecraft.carrot_on_a_stick\n',
+    // /trigger menu は OP でなくても使える
+    'data/egg_menu/function/load.mcfunction': 'scoreboard objectives add egg_menu_use minecraft.used:minecraft.carrot_on_a_stick\nscoreboard objectives add menu trigger\n',
     'data/egg_menu/function/tick.mcfunction': [
+      'execute as @a[scores={menu=1..}] run function egg_menu:open',
+      'scoreboard players set @a menu 0',
+      'scoreboard players enable @a menu',
       `execute as @a[scores={egg_menu_use=1..}] if items entity @s weapon.* ${MENU_ITEM} run function egg_menu:open`,
       'scoreboard players set @a egg_menu_use 0',
       'kill @e[type=item,nbt={Item:{components:{"minecraft:custom_data":{egg_menu:1b}}}}]',
@@ -196,6 +214,69 @@ function refreshMenus(except) {
     send(s.name, 'minecraft:reload');
   }
 }
+
+// ---------- OP・BAN の同期 ----------
+// どれかのサーバーでの追加・解除を全サーバーに広げる。
+// 起動中のサーバーはコマンドで、停止中はファイルを書き換えて合わせる。
+const NAME_OK = /^\.?\w{1,32}$/;
+const IP_OK = /^[0-9a-fA-F.:]{3,45}$/;
+const reasonOf = (e) => String(e.reason || '').replace(/[\r\n]+/g, ' ');
+const ACCESS = [
+  { file: 'ops.json', key: 'uuid', id: (e) => NAME_OK.test(e.name) && e.name, add: (id) => `op ${id}`, remove: (id) => `deop ${id}` },
+  { file: 'banned-players.json', key: 'uuid', id: (e) => NAME_OK.test(e.name) && e.name, add: (id, e) => `ban ${id} ${reasonOf(e)}`, remove: (id) => `pardon ${id}` },
+  { file: 'banned-ips.json', key: 'ip', id: (e) => IP_OK.test(e.ip) && e.ip, add: (id, e) => `ban-ip ${id} ${reasonOf(e)}`, remove: (id) => `pardon-ip ${id}` },
+];
+const accessFile = p('shared-access.json');
+const sentAccess = new Map(); // name -> 今の起動で送ったコマンド (失敗を繰り返し送らない)
+
+function syncAccess() {
+  const state = exists(accessFile) ? JSON.parse(fs.readFileSync(accessFile, 'utf8')) : {};
+  const before = JSON.stringify(state);
+  for (const kind of ACCESS) {
+    const data = state[kind.file] ||= { all: {}, seen: {} };
+    const current = new Map(); // name -> Map(key -> entry)
+    for (const s of servers) {
+      if (!exists(p(s.name))) continue;
+      const file = p(s.name, kind.file);
+      let list = [];
+      if (exists(file)) {
+        try { list = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; } // 書き込み中は次の回に
+      } else if (data.seen[s.name]?.length) delete data.seen[s.name]; // 消えたファイルは解除扱いにしない
+      current.set(s.name, new Map(list.filter((e) => e[kind.key]).map((e) => [e[kind.key], e])));
+    }
+    // まず全サーバーの変化を取り込む
+    for (const [name, entries] of current) {
+      const seen = data.seen[name];
+      for (const [k, e] of entries) if (!seen || !seen.includes(k)) data.all[k] = e;
+      for (const k of seen || []) if (!entries.has(k)) delete data.all[k];
+    }
+    // 次に各サーバーを合わせる
+    for (const [name, entries] of current) {
+      const missing = Object.entries(data.all).filter(([k]) => !entries.has(k));
+      const extra = [...entries].filter(([k]) => !data.all[k]);
+      data.seen[name] = [...entries.keys()];
+      if (!missing.length && !extra.length) continue;
+      if (!running(name)) {
+        fs.writeFileSync(p(name, kind.file), JSON.stringify(Object.values(data.all), null, 2));
+        data.seen[name] = Object.keys(data.all);
+      } else if (proc(name).status === 'running') {
+        const sent = sentAccess.get(name) || sentAccess.set(name, new Set()).get(name);
+        for (const [list, command] of [[missing, kind.add], [extra, kind.remove]]) {
+          for (const [, e] of list) {
+            const id = kind.id(e);
+            const line = id && command(id, e).trim();
+            if (line && !sent.has(line)) { sent.add(line); send(name, line); }
+          }
+        }
+        // 反対の操作は、あとでもう一度送れるようにする
+        for (const [, e] of missing) if (kind.id(e)) sent.delete(kind.remove(kind.id(e), e).trim());
+        for (const [, e] of extra) if (kind.id(e)) sent.delete(kind.add(kind.id(e), e).trim());
+      }
+    }
+  }
+  if (JSON.stringify(state) !== before) fs.writeFileSync(accessFile, JSON.stringify(state, null, 2));
+}
+const trySyncAccess = () => { try { syncAccess(); } catch (e) { log(`OP・BANの同期に失敗しました: ${e.message}`); } };
 
 // 追加したサーバーの初回起動後に、コマンドでしかできない設定を入れる
 const INIT_DELAY = 5000; // Done 直後のコマンドは失敗することがあるので少し待つ
@@ -267,7 +348,11 @@ function start(name) {
   if (SERVER_MEMORY && usedMemory() + memOf(name) > SERVER_MEMORY) {
     throw fail(`メモリが足りません (使用中 ${usedMemory()}MB + ${memOf(name)}MB > 上限 ${SERVER_MEMORY}MB)`);
   }
-  if (name === 'velocity') { writeVelocityConfig(); setGeyserPort(); velocityStale = false; } else setupBackend(servers.find((s) => s.name === name));
+  if (name === 'velocity') { writeVelocityConfig(); setGeyserPort(); velocityStale = false; } else {
+    setupBackend(servers.find((s) => s.name === name));
+    sentAccess.delete(name);
+    if (servers.some((s) => s.name === name)) trySyncAccess(); // 起動前にファイルを合わせる
+  }
 
   // 全部が1つのコンテナなので、CPU数に比例して増えるスレッドを抑える (上限に当たると起動できない)
   const args = ['-Xms128M', `-Xmx${memOf(name)}M`, `-XX:ActiveProcessorCount=${JAVA_CPUS}`, '-Dterminal.jline=false', '-Dterminal.ansi=false',
@@ -772,6 +857,7 @@ saveState();
 writeVelocityConfig();
 startAll();
 startPlayit();
+setInterval(trySyncAccess, Number(env.ACCESS_SYNC_MS) || 5000).unref();
 
 if (PANEL_ON) {
   http.createServer((req, res) => {
