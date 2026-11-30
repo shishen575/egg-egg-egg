@@ -5,7 +5,7 @@ const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 const readline = require('readline');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
 const env = process.env;
@@ -20,7 +20,7 @@ const DEFAULT_VELOCITY_PORT = !PANEL_ON ? SERVER_PORT : SERVER_PORT === 25565 ? 
 const GAMEMODES = ['survival', 'creative', 'adventure'];
 const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
 const JAR_RE = /^[A-Za-z0-9][A-Za-z0-9._+() -]{0,120}\.jar$/;
-const RESERVED = ['velocity', 'all', 'end', 'stop', 'try', 'panel', 'cache', 'node', 'trash', 'playit', 'playit-certs'];
+const RESERVED = ['velocity', 'all', 'end', 'stop', 'try', 'panel', 'cache', 'node', 'trash', 'playit', 'playit-certs', 'mariadb'];
 const UA = 'mc-network-egg/1.0';
 const MAX_UPLOAD = 100 * 1024 * 1024;
 
@@ -149,13 +149,16 @@ function writeRescuePack(name) {
 const propsOf = (name) => (exists(p(name, 'server.properties')) ? fs.readFileSync(p(name, 'server.properties'), 'utf8') : '');
 const levelOf = (name) => /^level-name=([\w .-]+?)\s*$/m.exec(propsOf(name))?.[1] || 'world';
 const MENU_ITEM ='carrot_on_a_stick[custom_data~{egg_menu:1b}]';
-const MENU_LABELS = { lobby: 'ロビー', survival: 'サバイバル', creative: 'クリエイティブ' };
+const MENU_LABELS = { lobby: 'ロビー', survival: 'サバイバル', creative: 'クリエイティブ', gun: '銃' };
 const MENU_COMMANDS = [
   [/^EconomyShopGUI/i, 'ショップ', 'economyshopgui:shop'],
   [/^EconomyShopGUI/i, 'まとめて売る', 'sellgui'],
   [/^iConomy/i, '残高', 'money'],
   [/^Jobs/i, '職業', 'jobs browse'],
   [/^mcMMO/i, 'スキル', 'mcstats'],
+  [/^QualityArmory/i, '銃を作る', 'qa craft'],
+  [/^QualityArmory/i, '銃を買う', 'qa shop'],
+  [/^GMusic/i, '音楽', 'gmusic'],
 ];
 function writeMenuPack(name) {
   const level = levelOf(name);
@@ -174,6 +177,10 @@ function writeMenuPack(name) {
   const open = actions.length
     ? `dialog show @s ${JSON.stringify({ type: 'minecraft:multi_action', title: 'MENU', actions, columns: 1 })}`
     : 'tellraw @s "移動できるサーバーがありません"';
+  // 1.21.5 以前の画面 (ViaBackwards の代用) では移動コマンドが Velocity に届かないので、チャットにもリンクを出す
+  const links = others.length ? `tellraw @s ${JSON.stringify(['移動: ', ...others.map((n) => ({
+    text: `[${MENU_LABELS[n] || n}] `, color: 'aqua', click_event: { action: 'run_command', command: `server ${n}` },
+  }))])}\n` : '';
   const missing = ['container.*', 'weapon.offhand', 'player.cursor', 'player.crafting.*']
     .map((slot) => `unless items entity @s ${slot} ${MENU_ITEM}`).join(' ');
   const files = {
@@ -198,7 +205,7 @@ function writeMenuPack(name) {
       'give @s carrot_on_a_stick[item_name="MENU",item_model="minecraft:compass",custom_data={egg_menu:1b}]',
       '',
     ].join('\n'),
-    'data/egg_menu/function/open.mcfunction': `${open}\n`,
+    'data/egg_menu/function/open.mcfunction': `${links}${open}\n`,
   };
   for (const [rel, text] of Object.entries(files)) {
     const file = path.join(base, ...rel.split('/'));
@@ -483,11 +490,163 @@ function startPlayit() {
   playit.on('close', () => { if (!shuttingDown) log('playit が終了しました。外部から接続できません'); });
 }
 
+// ---------- MariaDB (プラグイン用のデータベース) ----------
+// 有効にすると公式の配布物を取得し、コンテナ内 (127.0.0.1) だけで動かす
+const DB_ROOT = p('mariadb');
+const DB_VERSION = '11.4';
+const DB_API = env.MARIADB_API || 'https://downloads.mariadb.org/rest-api/mariadb';
+const DB_PORT = Number(env.MARIADB_PORT) || 3306;
+const DB_NAME = 'minecraft';
+const db = { child: null, status: 'off', error: '', lines: [] };
+const dbPath = (...a) => path.join(DB_ROOT, ...a);
+const dbEnabled = () => exists(dbPath('enabled'));
+const dbNote = (line) => {
+  db.lines.push(line);
+  if (db.lines.length > 200) db.lines.shift();
+};
+const dbLog = (m) => { dbNote(m); log(`MariaDB: ${m}`); };
+const dbInfo = () => ({
+  enabled: dbEnabled(), status: db.status, error: db.error, host: '127.0.0.1', port: DB_PORT,
+  database: DB_NAME, user: DB_NAME, passwordFile: 'mariadb/password', log: db.lines.slice(-60),
+});
+
+function dbSecret(file) {
+  fs.mkdirSync(DB_ROOT, { recursive: true });
+  if (!exists(dbPath(file))) fs.writeFileSync(dbPath(file), crypto.randomBytes(18).toString('hex'), { mode: 0o600 });
+  return fs.readFileSync(dbPath(file), 'utf8').trim();
+}
+
+// 外部コマンドを実行して、出力をログに残す
+function dbRun(cmd, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    for (const stream of [child.stdout, child.stderr]) readline.createInterface({ input: stream }).on('line', dbNote);
+    child.on('error', reject);
+    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${path.basename(cmd)} が失敗しました (code ${code})`))));
+  });
+}
+
+async function dbDownload() {
+  if (exists(dbPath('dist', '.complete'))) return;
+  db.status = 'downloading';
+  if (process.arch !== 'x64' && !env.MARIADB_API) throw new Error('x86_64 以外の CPU には対応していません');
+  const get = async (url, ms) => {
+    const res = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(ms) });
+    if (!res.ok) throw new Error(`取得できません (${res.status})`);
+    return res;
+  };
+  const data = await (await get(`${DB_API}/${DB_VERSION}/latest/`, 30000)).json();
+  const file = Object.values(data.releases).flatMap((r) => r.files)
+    .find((f) => /linux-systemd-x86_64\.tar\.gz$/.test(f.file_name));
+  if (!file?.checksum?.sha256sum) throw new Error('配布ファイルが見つかりません');
+  dbLog(`${file.file_name} をダウンロードします (数百MB)`);
+  const tar = dbPath('download.tar.gz');
+  const res = await get(env.MARIADB_API ? file.file_download_url : file.file_download_url.replace(/^http:/, 'https:'), 30 * 60000);
+  const hash = crypto.createHash('sha256');
+  await require('stream/promises').pipeline(res.body, async function* check(source) {
+    for await (const chunk of source) { hash.update(chunk); yield chunk; }
+  }, fs.createWriteStream(tar));
+  if (hash.digest('hex') !== file.checksum.sha256sum) throw new Error('ダウンロードしたファイルが壊れています');
+  dbLog('展開します');
+  fs.rmSync(dbPath('dist'), { recursive: true, force: true });
+  fs.mkdirSync(dbPath('dist'));
+  // テスト一式は大きいので展開しない
+  await dbRun('tar', ['-xzf', 'download.tar.gz', '-C', 'dist', '--strip-components=1', '--exclude=*/mariadb-test', '--exclude=*/mysql-test', '--exclude=*/sql-bench'], { cwd: DB_ROOT });
+  fs.writeFileSync(dbPath('dist', '.complete'), file.file_name);
+  fs.rmSync(tar);
+}
+
+async function startDb() {
+  if (db.child || ['downloading', 'preparing', 'starting'].includes(db.status)) return;
+  db.error = '';
+  db.status = 'preparing';
+  try {
+    await dbDownload();
+    db.status = 'preparing';
+    const dist = dbPath('dist');
+    const server = path.join(dist, 'bin', 'mariadbd');
+    const fake = env.MARIADB_BIN; // テスト用
+    const common = ['--no-defaults', `--basedir=${dist}`, `--datadir=${dbPath('data')}`];
+    if (!fake) {
+      const ldd = spawnSync('ldd', [server], { encoding: 'utf8' });
+      const missing = (ldd.stdout || '').split('\n').filter((l) => l.includes('not found')).map((l) => l.trim().split(' ')[0]);
+      if (missing.length) throw new Error(`足りないライブラリ: ${missing.join(', ')}`);
+    }
+    if (!exists(dbPath('data', 'mysql'))) {
+      dbLog('データベースを初期化します');
+      const args = [...common, '--auth-root-authentication-method=normal', '--skip-test-db'];
+      if (fake) await dbRun(process.execPath, [fake, 'install', ...args]);
+      else await dbRun(path.join(dist, 'scripts', 'mariadb-install-db'), args, { cwd: dist });
+    }
+    // 起動のたびに、利用者とパスワードをファイルの内容に合わせる
+    const user = `'${DB_NAME}'@'127.0.0.1'`;
+    const password = dbSecret('password');
+    fs.writeFileSync(dbPath('init.sql'), [
+      `CREATE DATABASE IF NOT EXISTS ${DB_NAME} CHARACTER SET utf8mb4;`,
+      `CREATE USER IF NOT EXISTS ${user};`,
+      `ALTER USER ${user} IDENTIFIED BY '${password}';`,
+      `GRANT ALL PRIVILEGES ON ${DB_NAME}.* TO ${user};`,
+      `ALTER USER 'root'@'localhost' IDENTIFIED BY '${dbSecret('root-password')}';`,
+      '',
+    ].join('\n'), { mode: 0o600 });
+    // コンテナのスレッド上限と、使えるメモリを考えて小さめにする
+    const args = [...common, '--bind-address=127.0.0.1', `--port=${DB_PORT}`, '--socket=/tmp/egg-mariadb.sock',
+      `--pid-file=${dbPath('mariadb.pid')}`, `--init-file=${dbPath('init.sql')}`, '--skip-name-resolve',
+      '--innodb-buffer-pool-size=128M', '--innodb-use-native-aio=0', '--max-connections=60',
+      '--thread-handling=pool-of-threads', '--thread-pool-size=2'];
+    if (shuttingDown) return;
+    db.status = 'starting';
+    const child = fake ? spawn(process.execPath, [fake, 'server', ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
+      : spawn(server, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    db.child = child;
+    for (const stream of [child.stdout, child.stderr]) {
+      readline.createInterface({ input: stream }).on('line', (line) => {
+        dbNote(line);
+        if (line.includes('ready for connections') && db.status === 'starting') { db.status = 'running'; dbLog('起動しました'); }
+      });
+    }
+    const done = (why) => {
+      if (db.child !== child) return;
+      db.child = null;
+      if (shuttingDown) { db.status = 'off'; return; }
+      db.status = 'failed';
+      db.error = `終了しました (${why})`;
+      dbLog(db.error);
+    };
+    child.on('error', (e) => done(e.message));
+    child.on('close', (code) => done(`code ${code}`));
+    const until = Date.now() + START_TIMEOUT;
+    while (db.status === 'starting' && Date.now() < until && !shuttingDown) await new Promise((r) => setTimeout(r, 200));
+  } catch (e) {
+    db.status = 'failed';
+    db.error = e.message;
+    dbLog(e.message);
+  }
+}
+
+function enableDb() {
+  fs.mkdirSync(DB_ROOT, { recursive: true });
+  fs.writeFileSync(dbPath('enabled'), '');
+  startDb(); // ダウンロードに時間がかかるので待たない
+  return dbInfo();
+}
+
+function stopDb() {
+  const { child } = db;
+  if (!child) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
+    child.once('close', () => { clearTimeout(timer); resolve(); });
+    child.kill('SIGTERM');
+  });
+}
+
 async function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   log('停止します');
   await Promise.all([...procs.keys()].map(stop));
+  await stopDb(); // プラグインが保存し終わってから止める
   if (playit) playit.kill();
   process.exit(code);
 }
@@ -842,6 +1001,8 @@ async function handle(req, res) {
     return json(200, { panel: PANEL_ON ? SERVER_PORT : null, velocity: velocityPort(), geyser: geyserPort(), servers: servers.map((s) => ({ name: s.name, port: s.port })) });
   }
   if (route === 'GET /api/network') return json(200, await network());
+  if (route === 'GET /api/mariadb') return json(200, dbInfo());
+  if (route === 'POST /api/mariadb/enable') { await readJson(req); return json(200, enableDb()); }
   if (route === 'GET /api/log') return json(200, { lines: known(q('server')) ? proc(q('server')).lines.slice(-200) : [] });
   if (route === 'GET /api/plugins') return json(200, { plugins: listPlugins(q('server')) });
   if (route === 'GET /api/search') return json(200, { hits: await searchPlugins(q('server'), q('q').slice(0, 80)) });
@@ -898,7 +1059,8 @@ async function handle(req, res) {
 servers.forEach(setupBackend);
 saveState();
 writeVelocityConfig();
-startAll();
+// データベースを使うプラグインがあるので、先に起動しておく
+(dbEnabled() ? startDb() : Promise.resolve()).then(startAll);
 startPlayit();
 setInterval(() => { trySyncAccess(); trySyncMaps(); }, Number(env.ACCESS_SYNC_MS) || 5000).unref();
 
