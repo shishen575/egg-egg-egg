@@ -6,6 +6,10 @@ const http = require('http');
 const crypto = require('crypto');
 const readline = require('readline');
 const { spawn, spawnSync } = require('child_process');
+const net = require('net');
+
+// 遠いサーバーは標準の待ち時間 (0.25秒前後) では接続できず fetch が失敗するので延ばす
+net.setDefaultAutoSelectFamilyAttemptTimeout?.(5000);
 
 const ROOT = path.resolve(__dirname, '..');
 const env = process.env;
