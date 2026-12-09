@@ -69,6 +69,16 @@
             "field_type": "text"
         },
         {
+            "name": "Geyser・Floodgate 自動更新",
+            "description": "新しい版を自動でダウンロードし、velocity の次の起動で入れ替える。false なら管理画面のボタンでだけ更新する",
+            "env_variable": "GEYSER_AUTO_UPDATE",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|in:true,false",
+            "field_type": "text"
+        },
+        {
             "name": "playit シークレットキー",
             "description": "playit.gg で作ったエージェントのシークレットキー。他人に見せないこと",
             "env_variable": "PLAYIT_SECRET",

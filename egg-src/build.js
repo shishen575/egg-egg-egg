@@ -45,6 +45,8 @@ const egg = {
       '12文字以上。空なら管理画面は起動しない'),
     variable('GitHubから自動更新', 'AUTO_UPDATE', 'true', 'required|string|in:true,false',
       '起動のたびに管理プログラムを最新版にする'),
+    variable('Geyser・Floodgate 自動更新', 'GEYSER_AUTO_UPDATE', 'true', 'required|string|in:true,false',
+      '新しい版を自動でダウンロードし、velocity の次の起動で入れ替える。false なら管理画面のボタンでだけ更新する'),
     variable('playit シークレットキー', 'PLAYIT_SECRET', '', 'nullable|string|alpha_num|max:128',
       'playit.gg で作ったエージェントのシークレットキー。他人に見せないこと'),
     variable('Paper バージョン', 'MC_VERSION', '26.3', 'required|string|max:20', '変更後は再インストール'),

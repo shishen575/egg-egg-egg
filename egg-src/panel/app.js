@@ -132,6 +132,35 @@ $('createTunnels').onclick = () => {
   });
 };
 
+// ---------- Geyser・Floodgate の更新 ----------
+function showGeyser(g) {
+  const time = g.checked ? new Date(g.checked).toLocaleString() : 'まだ';
+  $('geyserNote').textContent = `${g.auto
+    ? '新しい版は自動でダウンロードし、velocity の次の起動で入れ替えます。'
+    : '自動更新は止めています (変数 GEYSER_AUTO_UPDATE)。'} 最終確認: ${time}`;
+  const rows = g.plugins.map((x) => {
+    if (!x.installed) return el('li', `${x.label}: 入っていません`);
+    const state = !x.update ? '最新' : x.ready ? '更新待ち (velocity の再起動で反映)' : '新しい版があります';
+    return el('li', `${x.label}: ${x.current} → 最新 ${x.latest} … ${state}`);
+  });
+  if (g.error) rows.push(el('li', g.error, { className: 'error' }));
+  $('geyserList').replaceChildren(...rows);
+  $('geyserBadge').hidden = !g.plugins.some((x) => x.update);
+}
+const loadGeyser = async () => showGeyser(await api('/api/geyser'));
+
+$('geyserCheck').onclick = () => run('Geyser の更新を確認', async () => {
+  showGeyser(await api('/api/geyser/check', {}));
+});
+$('geyserUpdate').onclick = () => {
+  if (!confirm('新しい版があれば入れて velocity を再起動します。参加中の全員が一度切断されます。よろしいですか?')) return;
+  run('Geyser を更新', async () => {
+    const r = await api('/api/geyser/update', {});
+    await loadGeyser();
+    return r.note;
+  });
+};
+
 // ---------- ポート設定 ----------
 async function loadPorts() {
   const d = await api('/api/ports');
@@ -318,7 +347,8 @@ async function start() {
   await loadFiles();
   loadNetwork().catch((e) => say(e.message, true));
   await loadPorts();
+  await loadGeyser();
   clearInterval(timer);
-  timer = setInterval(() => refresh().catch(() => {}), 3000);
+  timer = setInterval(() => refresh().then(() => $('geyser').open && loadGeyser()).catch(() => {}), 3000);
 }
 start().catch(showLogin);
