@@ -35,6 +35,16 @@ Minecraft Network Egg (Pterodactyl)
 `PANEL_PASSWORD` が空の場合は、Java版が割り当てポートで待ち受けます (playit の転送先もそのポート)。
 自宅内から Java版を直接つなぎたい場合は、25565 の割り当てを追加します。
 
+## Discord 通知
+管理画面の「Discord 通知」に Webhook の URL を貼って保存すると、次のときに Discord に送ります。
+
+- 起動完了 (playit の公開アドレス付き) と停止
+- サーバーの予期しない停止 (クラッシュなど)
+- Geyser・Floodgate の更新
+
+URL は Discord のチャンネル設定 → 連携サービス → ウェブフック で作ります。「テスト送信」で届くか確認できます。
+URL を知っている人は誰でもそのチャンネルに投稿できるので、他人に見せないでください。管理画面を使わない場合は、変数 `DISCORD_WEBHOOK` を Egg に追加して URL を入れても動きます。
+
 ## Geyser・Floodgate の更新
 Geyser と Floodgate は統合版の新しいバージョンに合わせて頻繁に更新されます。
 
