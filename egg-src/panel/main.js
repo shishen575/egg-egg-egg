@@ -34,51 +34,6 @@ const writeNew = (f, text) => { if (!exists(f)) fs.writeFileSync(f, text); };
 const log = (m) => console.log(`[egg] ${m}`);
 const fail = (msg, status = 400) => Object.assign(new Error(msg), { status });
 
-// ---------- Discord 通知 ----------
-// Webhook の URL は管理画面で設定する (notify.json)。管理画面を使わない場合は変数 DISCORD_WEBHOOK でもよい
-const NOTIFY_FILE = p('notify.json');
-const WEBHOOK_RE = /^https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+$/;
-const webhook = () => {
-  try { return JSON.parse(fs.readFileSync(NOTIFY_FILE, 'utf8')).webhook || ''; } catch { return (env.DISCORD_WEBHOOK || '').trim(); }
-};
-async function notify(text, { quiet = true } = {}) {
-  const url = webhook();
-  if (!WEBHOOK_RE.test(url)) {
-    if (quiet) return;
-    throw fail('Discord の Webhook URL が設定されていません');
-  }
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
-      body: JSON.stringify({ content: text.slice(0, 1900), allowed_mentions: { parse: [] } }),
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  } catch (e) {
-    if (!quiet) throw fail(`Discord に送れません (${e.message})`, 502);
-    log(`Discord に通知できません: ${e.message}`);
-  }
-}
-function setWebhook(url) {
-  url = String(url || '').trim();
-  if (url && !WEBHOOK_RE.test(url)) throw fail('Discord の Webhook URL (https://discord.com/api/webhooks/...) を入れてください');
-  fs.writeFileSync(NOTIFY_FILE, JSON.stringify({ webhook: url }), { mode: 0o600 });
-}
-const webhookInfo = () => {
-  const url = webhook();
-  return { set: WEBHOOK_RE.test(url), hint: WEBHOOK_RE.test(url) ? `…${url.slice(-6)}` : '' };
-};
-// 起動完了の通知。参加者に伝える公開アドレスも載せる
-async function notifyReady() {
-  let lines = [];
-  try {
-    const n = await network();
-    lines = n.tunnels.map((t) => `${t.type}: \`${t.address}\``);
-  } catch { /* アドレスなしで送る */ }
-  await notify(['🟢 サーバーが起動しました', ...lines].join('\n'));
-}
-
 if ((env.EULA || '').toLowerCase() !== 'true') {
   log('Minecraft EULA (https://aka.ms/MinecraftEULA) に同意する場合は、変数 EULA を true にしてください。');
   process.exit(1);
@@ -470,18 +425,16 @@ function start(name) {
       record(name, line);
       if (line.includes('Done (') && state.status === 'starting') {
         state.status = 'running';
-        if (name === 'velocity' && !announced) { announced = true; log('READY'); notifyReady(); }
+        if (name === 'velocity' && !announced) { announced = true; log('READY'); }
         if (name !== 'velocity') initWorld(name);
       }
     });
   }
   const done = (why) => {
     if (state.child !== child) return;
-    const expected = state.status === 'stopping' || shuttingDown;
     state.child = null;
     state.status = 'stopped';
     record(name, `--- 終了しました (${why}) ---`);
-    if (!expected) notify(`⚠️ ${name} が予期せず停止しました (${why})`);
     // 管理画面がないと復旧できないので、Velocity が落ちたら全体を終了する
     if (name === 'velocity' && !PANEL_ON && !shuttingDown) shutdown(1);
   };
@@ -700,7 +653,6 @@ async function shutdown(code = 0) {
   await Promise.all([...procs.keys()].map(stop));
   await stopDb(); // プラグインが保存し終わってから止める
   if (playit) playit.kill();
-  await notify(code ? '🔴 サーバーが異常終了しました' : '🔴 サーバーを停止しました');
   process.exit(code);
 }
 process.on('SIGTERM', () => shutdown());
@@ -1093,7 +1045,6 @@ function applyGeyser() {
       const item = geyser.plugins.find((i) => i.label === x.label);
       if (item) Object.assign(item, { current: info.version, update: item.latest !== info.version, ready: false });
       log(`${x.label} を ${info.version} に更新しました`);
-      notify(`⬆️ ${x.label} を ${info.version} に更新しました`);
     } catch (e) {
       log(`${x.label} を更新できません: ${e.message}`);
       fs.rmSync(staged, { force: true });
@@ -1196,7 +1147,6 @@ async function handle(req, res) {
   }
   if (route === 'GET /api/network') return json(200, await network());
   if (route === 'GET /api/mariadb') return json(200, dbInfo());
-  if (route === 'GET /api/notify') return json(200, webhookInfo());
   if (route === 'GET /api/geyser') return json(200, { ...geyser, auto: GEYSER_AUTO });
   if (route === 'POST /api/mariadb/enable') { await readJson(req); return json(200, enableDb()); }
   if (route === 'GET /api/log') return json(200, { lines: known(q('server')) ? proc(q('server')).lines.slice(-200) : [] });
@@ -1233,8 +1183,6 @@ async function handle(req, res) {
   switch (url.pathname) {
     case '/api/ports': return json(200, setPorts(body));
     case '/api/playit/create': return json(200, await createTunnels());
-    case '/api/notify': setWebhook(body.webhook); return json(200, webhookInfo());
-    case '/api/notify/test': await notify('🔔 管理画面からのテスト通知です', { quiet: false }); break;
     case '/api/geyser/check': await checkGeyser({ download: false }); return json(200, { ...geyser, auto: GEYSER_AUTO });
     case '/api/geyser/update': return json(200, await updateGeyser());
     case '/api/start': start(name); break;

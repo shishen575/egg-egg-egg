@@ -132,15 +132,6 @@ $('createTunnels').onclick = () => {
   });
 };
 
-// ---------- Discord 通知 ----------
-const showNotify = (n) => { $('notifyState').textContent = n.set ? `(設定済み ${n.hint})` : '(未設定)'; };
-const loadNotify = async () => showNotify(await api('/api/notify'));
-onSubmit('notify', (form) => run('通知先を保存', async () => {
-  showNotify(await api('/api/notify', { webhook: form.elements.webhook.value }));
-  form.reset();
-}));
-$('notifyTest').onclick = () => run('テスト通知を送信', () => api('/api/notify/test', {}).then(() => 'Discord に送りました'));
-
 // ---------- Geyser・Floodgate の更新 ----------
 function showGeyser(g) {
   const time = g.checked ? new Date(g.checked).toLocaleString() : 'まだ';
@@ -167,7 +158,6 @@ $('geyserUpdate').onclick = () => {
   run('Geyser を更新', async () => {
     const r = await api('/api/geyser/update', {});
     await loadGeyser();
-  await loadNotify();
     return r.note;
   });
 };
@@ -359,7 +349,6 @@ async function start() {
   loadNetwork().catch((e) => say(e.message, true));
   await loadPorts();
   await loadGeyser();
-  await loadNotify();
   clearInterval(timer);
   timer = setInterval(() => refresh().then(() => $('geyser').open && loadGeyser()).catch(() => {}), 3000);
 }
