@@ -132,35 +132,66 @@ $('createTunnels').onclick = () => {
   });
 };
 
-// ---------- Geyser・Floodgate の更新 ----------
+// ---------- プラグインの自動更新 ----------
 function showGeyser(g) {
   const time = g.checked ? new Date(g.checked).toLocaleString() : 'まだ';
   $('geyserNote').textContent = `${g.auto
-    ? '新しい版は自動でダウンロードし、velocity の次の起動で入れ替えます。'
+    ? '新しい版は自動でダウンロードし、そのサーバーの次の起動で入れ替えます。'
     : '自動更新は止めています (変数 GEYSER_AUTO_UPDATE)。'} 最終確認: ${time}`;
   const rows = g.plugins.map((x) => {
-    if (!x.installed) return el('li', `${x.label}: 入っていません`);
-    const state = !x.update ? '最新' : x.ready ? '更新待ち (velocity の再起動で反映)' : '新しい版があります';
+    const state = x.note || (!x.update ? '最新' : x.ready ? `更新待ち (${x.server} の再起動で反映)` : '新しい版があります');
     if (x.error) return el('li', `${x.label}: ${x.current || '?'} … 確認できません (${x.error})`, { className: 'error' });
     return el('li', `${x.label}: ${x.current} → 最新 ${x.latest} … ${state}`);
   });
   if (g.error) rows.push(el('li', g.error, { className: 'error' }));
+  if (!rows.length) rows.push(el('li', '対象がありません'));
   $('geyserList').replaceChildren(...rows);
   $('geyserBadge').hidden = !g.plugins.some((x) => x.update);
 }
 const loadGeyser = async () => showGeyser(await api('/api/geyser'));
 
-$('geyserCheck').onclick = () => run('Geyser の更新を確認', async () => {
+$('geyserCheck').onclick = () => run('プラグインの更新を確認', async () => {
   showGeyser(await api('/api/geyser/check', {}));
 });
 $('geyserUpdate').onclick = () => {
-  if (!confirm('新しい版があれば入れて velocity を再起動します。参加中の全員が一度切断されます。よろしいですか?')) return;
-  run('Geyser を更新', async () => {
+  if (!confirm('新しい版があれば入れて、該当するサーバーを再起動します。velocity が含まれる場合は参加中の全員が一度切断されます。よろしいですか?')) return;
+  run('プラグインを更新', async () => {
     const r = await api('/api/geyser/update', {});
     await loadGeyser();
     return r.note;
   });
 };
+
+// ---------- バージョンを上げる ----------
+async function loadVersions() {
+  const data = await api('/api/versions');
+  $('versions').replaceChildren(...Object.entries(data).map(([project, v]) => {
+    const row = el('div', '', { className: 'row' });
+    row.append(el('span', `${v.label} ${v.current}`));
+    if (v.error) { row.append(el('span', `一覧を取得できません (${v.error})`, { className: 'error' })); return row; }
+    if (!v.options.length) { row.append(el('span', '新しいバージョンはありません', { className: 'note' })); return row; }
+    const select = el('select', '');
+    select.append(...v.options.map((o) => el('option', `${o.version}${o.pre ? ' (正式版の前)' : ''}`, { value: o.version })));
+    row.append(select, el('button', 'このバージョンに上げる', {
+      type: 'button',
+      onclick: () => {
+        const to = select.value;
+        const warn = project === 'paper'
+          ? `Paper を ${v.current} から ${to} に上げ、全サーバーを再起動します。ワールドは ${v.current} に戻せません。バックアップは取りましたか?`
+          : `Velocity を ${v.current} から ${to} に上げ、velocity を再起動します。参加中の全員が一度切断されます。`;
+        if (!confirm(warn)) return;
+        run(`${v.label} を ${to} に上げる`, async () => {
+          const r = await api('/api/versions', { project, version: to });
+          await loadVersions();
+          await loadGeyser();
+          return r.note;
+        });
+      },
+    }));
+    return row;
+  }));
+}
+$('versionsLoad').onclick = () => run('バージョン一覧を取得', loadVersions);
 
 // ---------- ポート設定 ----------
 async function loadPorts() {
