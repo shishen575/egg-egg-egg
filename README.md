@@ -35,14 +35,15 @@ Minecraft Network Egg (Pterodactyl)
 `PANEL_PASSWORD` が空の場合は、Java版が割り当てポートで待ち受けます (playit の転送先もそのポート)。
 自宅内から Java版を直接つなぎたい場合は、25565 の割り当てを追加します。
 
-## Geyser・Floodgate の更新
-Geyser と Floodgate は統合版の新しいバージョンに合わせて頻繁に更新されます。
+## Geyser・Floodgate・MCXboxBroadcast の更新
+Geyser と Floodgate、フレンド一覧から参加できるようにする MCXboxBroadcast (Geyser の extensions に入れた場合) は、統合版の新しいバージョンに合わせて頻繁に更新されます。
+MCXboxBroadcast が古いと、統合版で「参加しようとしているホストは古いバージョン」と出て入れません。
 
-- 起動時と6時間ごとに GeyserMC の最新ビルドを確認し、新しければ `cache/` にダウンロードしておきます (SHA-256 を照合)
+- 起動時と6時間ごとに最新ビルド (Geyser・Floodgate は GeyserMC、MCXboxBroadcast は Modrinth) を確認し、新しければ `cache/` にダウンロードしておきます (ハッシュを照合)
 - ダウンロードした版は、velocity の次の起動 (サーバーの再起動、または管理画面での velocity の再起動) で入れ替わります。プレイ中に勝手に切断することはありません
-- 管理画面の「Geyser・Floodgate の更新」で、今の版と最新版の確認、「更新して velocity を再起動」ですぐに反映できます
+- 管理画面の「Geyser・Floodgate・MCXboxBroadcast の更新」で、今の版と最新版の確認、「更新して velocity を再起動」ですぐに反映できます
 - 変数 `GEYSER_AUTO_UPDATE` を false にすると自動ダウンロードを止め、ボタンでだけ更新します (確認と表示は続けます)
-- Geyser や Floodgate の jar を削除・無効化した場合は更新しません。設定 (`config.yml` や Floodgate の `key.pem`) は変わりません
+- jar を入れていない・削除した場合は更新しません。設定 (`config.yml` や Floodgate の `key.pem`) は変わりません
 
 ## ロビーのポータル
 Advanced Portals がロビーに自動で入ります。ゲーム内で一度だけ作ってください。

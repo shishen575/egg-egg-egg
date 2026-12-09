@@ -141,6 +141,7 @@ function showGeyser(g) {
   const rows = g.plugins.map((x) => {
     if (!x.installed) return el('li', `${x.label}: 入っていません`);
     const state = !x.update ? '最新' : x.ready ? '更新待ち (velocity の再起動で反映)' : '新しい版があります';
+    if (x.error) return el('li', `${x.label}: ${x.current || '?'} … 確認できません (${x.error})`, { className: 'error' });
     return el('li', `${x.label}: ${x.current} → 最新 ${x.latest} … ${state}`);
   });
   if (g.error) rows.push(el('li', g.error, { className: 'error' }));
