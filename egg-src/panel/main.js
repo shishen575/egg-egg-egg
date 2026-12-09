@@ -926,7 +926,7 @@ async function createTunnels() {
   }
 }
 
-// ---------- プラグインの自動更新 (Geyser・Floodgate・MCXboxBroadcast・ViaVersion 系) ----------
+// ---------- 自動更新 (Velocity・Paper 本体と Geyser・ViaVersion などのプラグイン) ----------
 // 新しいビルドを cache/updates/ にダウンロードしておき、そのサーバーを起動するときに入れ替える (動いている jar は触らない)
 const GEYSER_API = env.GEYSER_API || 'https://download.geysermc.org/v2/projects'; // 上書きはテスト用
 const MODRINTH_API = env.MODRINTH_API || 'https://api.modrinth.com/v2'; // 上書きはテスト用
@@ -942,6 +942,17 @@ async function geyserLatest(project) {
   if (!meta.version || !Number.isInteger(meta.build) || !HEX.sha256.test(hash || '')) throw new Error('応答の形式が想定外です');
   return { version: `${meta.version} (build ${meta.build})`, algo: 'sha256', hash,
     url: `${base}/versions/${meta.version}/builds/${meta.build}/downloads/velocity` };
+}
+// PaperMC (Velocity・Paper 本体) の、指定したバージョンの最新ビルド。バージョンは変数のまま変えない
+const PAPER_API = env.PAPER_API || 'https://fill.papermc.io/v3/projects'; // 上書きはテスト用
+const VELOCITY_VERSION = env.VELOCITY_VERSION || '4.3.1';
+async function paperLatest(project, version) {
+  const meta = await (await updateGet(`${PAPER_API}/${project}/versions/${encodeURIComponent(version)}/builds/latest`, 30000)).json();
+  const dl = meta.downloads?.['server:default'];
+  const hash = dl?.checksums?.sha256;
+  if (!Number.isInteger(meta.id) || !HEX.sha256.test(hash || '') || !dl.url) throw new Error('応答の形式が想定外です');
+  if (new URL(dl.url).protocol !== 'https:' && !env.PAPER_API) throw new Error('想定外の配布元です');
+  return { version: `${version} build ${meta.id}`, algo: 'sha256', hash, url: dl.url };
 }
 // Modrinth の最新リリース (開発版は使わない)
 async function modrinthLatest(project, loader) {
@@ -979,6 +990,13 @@ function updateTargets() {
     : where === 'extensions' ? [['velocity', p('velocity', 'plugins', 'Geyser-Velocity', 'extensions')]]
       : [['velocity', p('velocity', 'plugins')], ...servers.map((s) => [s.name, p(s.name, 'plugins')])]);
   const list = [];
+  // 本体 (velocity.jar と各サーバーの server.jar)
+  const core = (server, file, id, label, latest) => exists(file) && list.push({
+    id, label, server, file, latest, match: /\.jar$/, loader: id, key: server === 'velocity' ? id : `${server}:${id}`,
+    name: label, staged: p('cache', 'updates', server, `${path.basename(file)}.new`),
+  });
+  core('velocity', p('velocity', 'velocity.jar'), 'velocity', 'Velocity', () => paperLatest('velocity', VELOCITY_VERSION));
+  for (const s of servers) core(s.name, p(s.name, 'server.jar'), 'paper', `Paper (${s.name})`, () => paperLatest('paper', MC_VERSION));
   for (const u of PLUGIN_UPDATES) {
     for (const [server, dir] of places(u.where)) {
       const name = exists(dir) && fs.readdirSync(dir).find((f) => u.match.test(f));
@@ -1012,6 +1030,7 @@ async function checkGeyser({ download = GEYSER_AUTO } = {}) {
   try {
     const versions = readVersions();
     const latest = new Map(); // 同じプロジェクトは1回だけ問い合わせる
+    const downloads = new Map(); // 同じファイルは1回だけダウンロードする
     const list = [];
     for (const x of updateTargets()) {
       const item = { label: x.name, server: x.server, current: '', latest: '', update: false, ready: false, error: '', note: '' };
@@ -1034,13 +1053,16 @@ async function checkGeyser({ download = GEYSER_AUTO } = {}) {
         item.ready = item.update && exists(x.staged) && hashFile(x.staged, want.algo) === want.hash;
         if (!item.update) { fs.rmSync(x.staged, { force: true }); fs.rmSync(`${x.staged}.json`, { force: true }); continue; }
         if (item.ready || !download) continue;
-        const data = Buffer.from(await (await updateGet(want.url, 10 * 60000)).arrayBuffer());
+        if (!downloads.has(want.url)) downloads.set(want.url, updateGet(want.url, 10 * 60000).then(async (r) => Buffer.from(await r.arrayBuffer())));
+        const data = await downloads.get(want.url);
         if (crypto.createHash(want.algo).update(data).digest('hex') !== want.hash) throw new Error('ハッシュが一致しません');
         fs.mkdirSync(path.dirname(x.staged), { recursive: true });
         fs.writeFileSync(`${x.staged}.tmp`, data);
         fs.renameSync(`${x.staged}.tmp`, x.staged);
         fs.writeFileSync(`${x.staged}.json`, JSON.stringify({ version: want.version, algo: want.algo, hash: want.hash, filename: want.filename }));
         item.ready = true;
+        // 新しく追加するサーバーのひな形も新しくする (使用中のファイルではない)
+        if (x.id === 'paper' && !(exists(p('cache', 'paper.jar')) && hashFile(p('cache', 'paper.jar')) === want.hash)) fs.copyFileSync(x.staged, p('cache', 'paper.jar'));
         log(`${x.name} ${want.version} をダウンロードしました。${x.server} の次の起動で入れ替えます`);
       } catch (e) {
         item.error = e.message;

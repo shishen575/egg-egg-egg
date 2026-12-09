@@ -144,7 +144,7 @@ function showGeyser(g) {
     return el('li', `${x.label}: ${x.current} → 最新 ${x.latest} … ${state}`);
   });
   if (g.error) rows.push(el('li', g.error, { className: 'error' }));
-  if (!rows.length) rows.push(el('li', '対象のプラグインは入っていません'));
+  if (!rows.length) rows.push(el('li', '対象がありません'));
   $('geyserList').replaceChildren(...rows);
   $('geyserBadge').hidden = !g.plugins.some((x) => x.update);
 }
