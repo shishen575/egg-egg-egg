@@ -973,28 +973,60 @@ async function createTunnels() {
   }
 }
 
-// ---------- Geyser・Floodgate の更新 ----------
+// ---------- Geyser・Floodgate・MCXboxBroadcast の更新 ----------
 // 新しいビルドを cache/ にダウンロードしておき、velocity を起動するときに入れ替える (動いている jar は触らない)
 const GEYSER_API = env.GEYSER_API || 'https://download.geysermc.org/v2/projects'; // 上書きはテスト用
+const MODRINTH_API = env.MODRINTH_API || 'https://api.modrinth.com/v2'; // 上書きはテスト用
 const GEYSER_AUTO = (env.GEYSER_AUTO_UPDATE || 'true').toLowerCase() !== 'false';
 const GEYSER_CHECK_MS = Number(env.GEYSER_CHECK_MS) || 6 * 3600 * 1000;
+const EXT_DIR = p('velocity', 'plugins', 'Geyser-Velocity', 'extensions');
+const HEX = { sha256: /^[0-9a-f]{64}$/, sha512: /^[0-9a-f]{128}$/ };
+
+// GeyserMC の配布サーバーの最新ビルド
+const geyserLatest = (project) => async () => {
+  const base = `${GEYSER_API}/${project}`;
+  const meta = await (await updateGet(`${base}/versions/latest/builds/latest`, 30000)).json();
+  const hash = meta.downloads?.velocity?.sha256;
+  if (!meta.version || !Number.isInteger(meta.build) || !HEX.sha256.test(hash || '')) throw new Error('応答の形式が想定外です');
+  return { version: `${meta.version} (build ${meta.build})`, algo: 'sha256', hash,
+    url: `${base}/versions/${meta.version}/builds/${meta.build}/downloads/velocity` };
+};
+// Modrinth の最新リリース (Geyser 拡張)
+const modrinthLatest = (project) => async () => {
+  const q = new URLSearchParams({ loaders: JSON.stringify(['geyser']) });
+  const versions = await (await updateGet(`${MODRINTH_API}/project/${project}/version?${q}`, 30000)).json();
+  const v = versions.find((x) => x.version_type === 'release') || versions[0];
+  const file = v && (v.files.find((f) => f.primary) || v.files[0]);
+  if (!file || !HEX.sha512.test(file.hashes?.sha512 || '')) throw new Error('応答の形式が想定外です');
+  if (!env.MODRINTH_API && new URL(file.url).origin !== 'https://cdn.modrinth.com') throw new Error('想定外の配布元です');
+  return { version: `build ${v.version_number}`, algo: 'sha512', hash: file.hashes.sha512, url: file.url };
+};
+
+// file() は入っている jar の場所。外した・無効にした (.disabled) 場合は null で、更新しない
 const PROXY_PLUGINS = [
-  { project: 'geyser', label: 'Geyser', file: 'Geyser-Velocity.jar' },
-  { project: 'floodgate', label: 'Floodgate', file: 'floodgate-velocity.jar' },
+  { id: 'geyser', label: 'Geyser', stage: 'Geyser-Velocity.jar', latest: geyserLatest('geyser'),
+    file: () => p('velocity', 'plugins', 'Geyser-Velocity.jar') },
+  { id: 'floodgate', label: 'Floodgate', stage: 'floodgate-velocity.jar', latest: geyserLatest('floodgate'),
+    file: () => p('velocity', 'plugins', 'floodgate-velocity.jar') },
+  { id: 'mcxboxbroadcast', label: 'MCXboxBroadcast', stage: 'MCXboxBroadcastExtension.jar', latest: modrinthLatest('mcxboxbroadcast'),
+    file: () => {
+      const name = exists(EXT_DIR) && fs.readdirSync(EXT_DIR).find((f) => /^mcxboxbroadcast.*\.jar$/i.test(f));
+      return name ? path.join(EXT_DIR, name) : p('velocity', 'plugins', 'Geyser-Velocity', 'extensions', 'MCXboxBroadcastExtension.jar');
+    } },
 ];
 const VERSIONS_FILE = p('velocity', 'plugins', '.egg-versions.json'); // 入れた版の記録 (表示用)
 const geyser = { checked: 0, error: '', busy: false, plugins: [] };
-const stagedOf = (x) => p('cache', `${x.file}.new`);
-const sha256File = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const stagedOf = (x) => p('cache', `${x.stage}.new`);
+const hashFile = (f, algo = 'sha256') => crypto.createHash(algo).update(fs.readFileSync(f)).digest('hex');
 const readVersions = () => { try { return JSON.parse(fs.readFileSync(VERSIONS_FILE, 'utf8')); } catch { return {}; } };
 
-async function geyserGet(url, ms) {
+async function updateGet(url, ms) {
   const res = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(ms) });
-  if (!res.ok) throw new Error(`GeyserMC から取得できません (${res.status})`);
+  if (!res.ok) throw new Error(`${new URL(url).host} から取得できません (${res.status})`);
   return res;
 }
 
-// 最新版を調べ、入っているものより新しければ cache/ に置く。プラグインを外した・無効にした場合は何もしない
+// 最新版を調べ、入っているものより新しければ cache/ に置く。1つ失敗しても他は続ける
 async function checkGeyser({ download = GEYSER_AUTO } = {}) {
   if (geyser.busy) throw fail('確認中です');
   geyser.busy = true;
@@ -1002,32 +1034,35 @@ async function checkGeyser({ download = GEYSER_AUTO } = {}) {
     const versions = readVersions();
     const list = [];
     for (const x of PROXY_PLUGINS) {
-      const file = p('velocity', 'plugins', x.file);
-      const item = { label: x.label, installed: exists(file), current: '', latest: '', update: false, ready: false };
+      const file = x.file();
+      const item = { label: x.label, installed: exists(file), current: '', latest: '', update: false, ready: false, error: '' };
       list.push(item);
       if (!item.installed) continue;
-      const base = `${GEYSER_API}/${x.project}`;
-      const meta = await (await geyserGet(`${base}/versions/latest/builds/latest`, 30000)).json();
-      const dl = meta.downloads?.velocity;
-      if (!meta.version || !Number.isInteger(meta.build) || !/^[0-9a-f]{64}$/.test(dl?.sha256 || '')) throw new Error(`${x.label}: 応答の形式が想定外です`);
-      const latest = `${meta.version} (build ${meta.build})`;
-      const sum = sha256File(file);
-      if (sum === dl.sha256) versions[x.project] = { version: latest, sha256: sum };
-      item.current = versions[x.project]?.sha256 === sum ? versions[x.project].version : '不明';
-      item.latest = latest;
-      item.update = sum !== dl.sha256;
       const staged = stagedOf(x);
-      item.ready = item.update && exists(staged) && sha256File(staged) === dl.sha256;
-      if (!item.update) { fs.rmSync(staged, { force: true }); fs.rmSync(`${staged}.json`, { force: true }); continue; }
-      if (item.ready || !download) continue;
-      const data = Buffer.from(await (await geyserGet(`${base}/versions/${meta.version}/builds/${meta.build}/downloads/velocity`, 10 * 60000)).arrayBuffer());
-      if (crypto.createHash('sha256').update(data).digest('hex') !== dl.sha256) throw new Error(`${x.label}: ハッシュが一致しません`);
-      fs.mkdirSync(p('cache'), { recursive: true });
-      fs.writeFileSync(`${staged}.tmp`, data);
-      fs.renameSync(`${staged}.tmp`, staged);
-      fs.writeFileSync(`${staged}.json`, JSON.stringify({ version: latest, sha256: dl.sha256 }));
-      item.ready = true;
-      log(`${x.label} ${latest} をダウンロードしました。velocity の次の起動で入れ替えます`);
+      try {
+        const want = await x.latest();
+        const sum = hashFile(file, want.algo);
+        if (sum === want.hash) versions[x.id] = { version: want.version, algo: want.algo, hash: sum };
+        const known = versions[x.id]; // 以前の記録は { version, sha256 }
+        const knownAlgo = known?.algo || 'sha256';
+        item.current = known && (known.hash || known.sha256) === (knownAlgo === want.algo ? sum : hashFile(file, knownAlgo)) ? known.version : '不明';
+        item.latest = want.version;
+        item.update = sum !== want.hash;
+        item.ready = item.update && exists(staged) && hashFile(staged, want.algo) === want.hash;
+        if (!item.update) { fs.rmSync(staged, { force: true }); fs.rmSync(`${staged}.json`, { force: true }); continue; }
+        if (item.ready || !download) continue;
+        const data = Buffer.from(await (await updateGet(want.url, 10 * 60000)).arrayBuffer());
+        if (crypto.createHash(want.algo).update(data).digest('hex') !== want.hash) throw new Error('ハッシュが一致しません');
+        fs.mkdirSync(p('cache'), { recursive: true });
+        fs.writeFileSync(`${staged}.tmp`, data);
+        fs.renameSync(`${staged}.tmp`, staged);
+        fs.writeFileSync(`${staged}.json`, JSON.stringify({ version: want.version, algo: want.algo, hash: want.hash }));
+        item.ready = true;
+        log(`${x.label} ${want.version} をダウンロードしました。velocity の次の起動で入れ替えます`);
+      } catch (e) {
+        item.error = e.message;
+        log(`${x.label} の更新確認に失敗しました: ${e.message}`);
+      }
     }
     fs.writeFileSync(VERSIONS_FILE, JSON.stringify(versions, null, 2));
     geyser.plugins = list;
@@ -1048,13 +1083,13 @@ function applyGeyser() {
   const versions = readVersions();
   for (const x of PROXY_PLUGINS) {
     const staged = stagedOf(x);
-    const file = p('velocity', 'plugins', x.file);
+    const file = x.file();
     if (!exists(staged) || !exists(file)) continue; // 間に外されたものは戻さない
     try {
       const info = JSON.parse(fs.readFileSync(`${staged}.json`, 'utf8'));
-      if (sha256File(staged) !== info.sha256) throw new Error('ファイルが壊れています');
+      if (hashFile(staged, info.algo) !== info.hash) throw new Error('ファイルが壊れています');
       fs.renameSync(staged, file);
-      versions[x.project] = info;
+      versions[x.id] = info;
       const item = geyser.plugins.find((i) => i.label === x.label);
       if (item) Object.assign(item, { current: info.version, update: item.latest !== info.version, ready: false });
       log(`${x.label} を ${info.version} に更新しました`);
@@ -1072,7 +1107,7 @@ function applyGeyser() {
 async function updateGeyser() {
   const list = await checkGeyser({ download: true });
   const names = list.filter((i) => i.ready).map((i) => `${i.label} ${i.latest}`);
-  if (!names.length) return { note: 'Geyser・Floodgate は最新です' };
+  if (!names.length) return { note: `すべて最新です${list.some((i) => i.error) ? ' (確認できなかったものがあります)' : ''}` };
   if (!running('velocity')) return { note: `ダウンロードしました。velocity の起動時に入れ替えます: ${names.join(', ')}` };
   (async () => { await stop('velocity'); start('velocity'); })()
     .catch((e) => log(`velocity を再起動できません: ${e.message}`));
