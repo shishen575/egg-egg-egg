@@ -13,7 +13,11 @@ net.setDefaultAutoSelectFamilyAttemptTimeout?.(5000);
 
 const ROOT = path.resolve(__dirname, '..');
 const env = process.env;
-const MC_VERSION = env.MC_VERSION || '26.3';
+// 管理画面で選んだバージョン (version.json) は、変数 MC_VERSION / VELOCITY_VERSION より優先する
+const VERSION_FILE = path.join(ROOT, 'version.json');
+const chosen = (() => { try { return JSON.parse(fs.readFileSync(VERSION_FILE, 'utf8')); } catch { return {}; } })();
+let MC_VERSION = chosen.paper || env.MC_VERSION || '26.3';
+let VELOCITY_VERSION = chosen.velocity || env.VELOCITY_VERSION || '4.3.1';
 const SERVER_PORT = Number(env.SERVER_PORT) || 25565; // パネルが自動で割り当てたポート
 const SERVER_MEMORY = Number(env.SERVER_MEMORY) || 0; // 0 は上限なし
 const PANEL_USER = env.PANEL_USER || 'admin';
@@ -25,7 +29,7 @@ const GAMEMODES = ['survival', 'creative', 'adventure'];
 const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
 const JAR_RE = /^[A-Za-z0-9][A-Za-z0-9._+() -]{0,120}\.jar$/;
 const RESERVED = ['velocity', 'all', 'end', 'stop', 'try', 'panel', 'cache', 'node', 'trash', 'playit', 'playit-certs', 'mariadb'];
-const UA = 'mc-network-egg/1.0';
+const UA = 'mc-network-egg/1.0 (+https://github.com/shishen575/egg-egg-egg)'; // PaperMC は連絡先付きの UA が必要
 const MAX_UPLOAD = 100 * 1024 * 1024;
 
 const p = (...a) => path.join(ROOT, ...a);
@@ -945,14 +949,76 @@ async function geyserLatest(project) {
 }
 // PaperMC (Velocity・Paper 本体) の、指定したバージョンの最新ビルド。バージョンは変数のまま変えない
 const PAPER_API = env.PAPER_API || 'https://fill.papermc.io/v3/projects'; // 上書きはテスト用
-const VELOCITY_VERSION = env.VELOCITY_VERSION || '4.3.1';
+// 安定版 (STABLE) の最新を使う。安定版がまだないバージョンは試験版の最新
+async function paperBuild(project, version) {
+  const builds = await (await updateGet(`${PAPER_API}/${project}/versions/${encodeURIComponent(version)}/builds`, 30000)).json();
+  if (!Array.isArray(builds) || !builds.length) throw new Error(`${version} のビルドがありません`);
+  const sorted = [...builds].sort((a, b) => b.id - a.id);
+  return sorted.find((b) => b.channel === 'STABLE') || sorted[0];
+}
 async function paperLatest(project, version) {
-  const meta = await (await updateGet(`${PAPER_API}/${project}/versions/${encodeURIComponent(version)}/builds/latest`, 30000)).json();
+  const meta = await paperBuild(project, version);
   const dl = meta.downloads?.['server:default'];
   const hash = dl?.checksums?.sha256;
   if (!Number.isInteger(meta.id) || !HEX.sha256.test(hash || '') || !dl.url) throw new Error('応答の形式が想定外です');
   if (new URL(dl.url).protocol !== 'https:' && !env.PAPER_API) throw new Error('想定外の配布元です');
-  return { version: `${version} build ${meta.id}`, algo: 'sha256', hash, url: dl.url };
+  return { version: `${version} build ${meta.id}${meta.channel === 'STABLE' ? '' : ` (${meta.channel || '試験版'})`}`, algo: 'sha256', hash, url: dl.url };
+}
+
+// ---------- バージョンの変更 (管理画面のボタン) ----------
+// 数字を順に比べる (26.3 < 26.3.1 < 26.4)。-rc や -pre は正式版より前
+function compareVersions(a, b) {
+  const split = (v) => { const [base, ...rest] = String(v).split('-'); return [base.split('.').map(Number), rest.join('-')]; };
+  const [[x, xPre], [y, yPre]] = [split(a), split(b)];
+  for (let i = 0; i < Math.max(x.length, y.length); i += 1) {
+    const d = (x[i] || 0) - (y[i] || 0);
+    if (d) return d;
+  }
+  if (xPre === yPre) return 0;
+  if (!xPre || !yPre) return xPre ? -1 : 1; // 26.4-rc-1 < 26.4
+  const rank = (t) => (/snapshot/i.test(t) ? 0 : /pre/i.test(t) ? 1 : /rc/i.test(t) ? 2 : 3);
+  const num = (t) => Number(/(\d+)$/.exec(t)?.[1] || 0);
+  return rank(xPre) - rank(yPre) || num(xPre) - num(yPre);
+}
+const preRelease = (v) => /-(?:rc|pre|snapshot)/i.test(v);
+const VERSION_PROJECTS = { paper: { label: 'Paper', current: () => MC_VERSION }, velocity: { label: 'Velocity', current: () => VELOCITY_VERSION } };
+
+async function versionOptions() {
+  const result = {};
+  for (const [project, info] of Object.entries(VERSION_PROJECTS)) {
+    const current = info.current();
+    try {
+      const data = await (await updateGet(`${PAPER_API}/${project}`, 30000)).json();
+      const all = Object.values(data.versions || {}).flat().filter((v) => typeof v === 'string');
+      // 今より新しいものだけ (ワールドは古いバージョンに戻せないので下げられない)
+      const newer = all.filter((v) => compareVersions(v, current) > 0).sort((a, b) => compareVersions(b, a)).slice(0, 8);
+      result[project] = { label: info.label, current, options: newer.map((v) => ({ version: v, pre: preRelease(v) })) };
+    } catch (e) {
+      result[project] = { label: info.label, current, options: [], error: e.message };
+    }
+  }
+  return result;
+}
+
+let changingVersion = false;
+async function changeVersion(project, version) {
+  if (!VERSION_PROJECTS[project]) throw fail('対象が不正です');
+  version = String(version || '');
+  if (!/^[0-9A-Za-z.+-]{1,40}$/.test(version)) throw fail('バージョンが不正です');
+  if (compareVersions(version, VERSION_PROJECTS[project].current()) <= 0) throw fail('今より新しいバージョンだけ選べます');
+  if (changingVersion || geyser.busy) throw fail('更新中です。少し待ってください');
+  changingVersion = true;
+  try {
+    const build = await paperLatest(project, version).catch((e) => { throw fail(`${version} を取得できません (${e.message})`, 502); });
+    const next = { ...chosen, [project]: version };
+    fs.writeFileSync(VERSION_FILE, JSON.stringify(next, null, 2));
+    Object.assign(chosen, next);
+    if (project === 'paper') MC_VERSION = version; else VELOCITY_VERSION = version;
+    log(`${VERSION_PROJECTS[project].label} を ${version} に変更します (${build.version})`);
+    return await updateGeyser();
+  } finally {
+    changingVersion = false;
+  }
 }
 // Modrinth の最新リリース (開発版は使わない)
 async function modrinthLatest(project, loader) {
@@ -1210,6 +1276,7 @@ async function handle(req, res) {
   }
   if (route === 'GET /api/network') return json(200, await network());
   if (route === 'GET /api/mariadb') return json(200, dbInfo());
+  if (route === 'GET /api/versions') return json(200, await versionOptions());
   if (route === 'GET /api/geyser') return json(200, { ...geyser, auto: GEYSER_AUTO });
   if (route === 'POST /api/mariadb/enable') { await readJson(req); return json(200, enableDb()); }
   if (route === 'GET /api/log') return json(200, { lines: known(q('server')) ? proc(q('server')).lines.slice(-200) : [] });
@@ -1248,6 +1315,7 @@ async function handle(req, res) {
     case '/api/playit/create': return json(200, await createTunnels());
     case '/api/geyser/check': await checkGeyser({ download: false }); return json(200, { ...geyser, auto: GEYSER_AUTO });
     case '/api/geyser/update': return json(200, await updateGeyser());
+    case '/api/versions': return json(200, await changeVersion(String(body.project || ''), body.version));
     case '/api/start': start(name); break;
     case '/api/stop': await stop(name); break;
     case '/api/restart':

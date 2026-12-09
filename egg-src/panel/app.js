@@ -162,6 +162,37 @@ $('geyserUpdate').onclick = () => {
   });
 };
 
+// ---------- バージョンを上げる ----------
+async function loadVersions() {
+  const data = await api('/api/versions');
+  $('versions').replaceChildren(...Object.entries(data).map(([project, v]) => {
+    const row = el('div', '', { className: 'row' });
+    row.append(el('span', `${v.label} ${v.current}`));
+    if (v.error) { row.append(el('span', `一覧を取得できません (${v.error})`, { className: 'error' })); return row; }
+    if (!v.options.length) { row.append(el('span', '新しいバージョンはありません', { className: 'note' })); return row; }
+    const select = el('select', '');
+    select.append(...v.options.map((o) => el('option', `${o.version}${o.pre ? ' (正式版の前)' : ''}`, { value: o.version })));
+    row.append(select, el('button', 'このバージョンに上げる', {
+      type: 'button',
+      onclick: () => {
+        const to = select.value;
+        const warn = project === 'paper'
+          ? `Paper を ${v.current} から ${to} に上げ、全サーバーを再起動します。ワールドは ${v.current} に戻せません。バックアップは取りましたか?`
+          : `Velocity を ${v.current} から ${to} に上げ、velocity を再起動します。参加中の全員が一度切断されます。`;
+        if (!confirm(warn)) return;
+        run(`${v.label} を ${to} に上げる`, async () => {
+          const r = await api('/api/versions', { project, version: to });
+          await loadVersions();
+          await loadGeyser();
+          return r.note;
+        });
+      },
+    }));
+    return row;
+  }));
+}
+$('versionsLoad').onclick = () => run('バージョン一覧を取得', loadVersions);
+
 // ---------- ポート設定 ----------
 async function loadPorts() {
   const d = await api('/api/ports');

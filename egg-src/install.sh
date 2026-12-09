@@ -45,6 +45,13 @@ json() {
   ./node/bin/node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const v=new Function("d","return "+process.argv[1])(JSON.parse(s));if(v==null){console.error("値がありません: "+process.argv[1]);process.exit(1)}console.log(v)})' "$1"
 }
 
+# 管理画面でバージョンを上げた場合 (version.json) は、変数よりそちらを使う
+if [ -f version.json ]; then
+  MC_VERSION=$(json "d.paper || '$MC_VERSION'" < version.json)
+  VELOCITY_VERSION=$(json "d.velocity || '$VELOCITY_VERSION'" < version.json)
+  echo "管理画面で選んだバージョン: Paper $MC_VERSION / Velocity $VELOCITY_VERSION"
+fi
+
 papermc() { # papermc プロジェクト バージョン 保存先
   local meta url sum
   meta=$(get "https://fill.papermc.io/v3/projects/$1/versions/$2/builds/latest")
