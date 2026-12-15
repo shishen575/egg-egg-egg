@@ -23,7 +23,7 @@ async function api(path, body, raw) {
   });
   const data = await res.json();
   if (res.status === 401 && path !== '/api/login') showLogin();
-  if (!res.ok) throw new Error(data.error || res.status);
+  if (!res.ok) throw Object.assign(new Error(data.error || res.status), { code: data.code });
   return data;
 }
 
@@ -332,7 +332,13 @@ onSubmit('search', (form) => run('検索', async () => {
       el('span', ` ${h.description} `),
       el('button', `${server} に入れる`, {
         onclick: () => run(`${h.title} を導入`, async () => {
-          const r = await api('/api/plugins/install', { server, id: h.id });
+          let r;
+          try {
+            r = await api('/api/plugins/install', { server, id: h.id });
+          } catch (e) {
+            if (e.code !== 'unsupported' || !confirm(`${e.message}。対応表にない最新版を入れますか? 動かないこともあるので、入れたら再起動してログを確認してください。`)) throw e;
+            r = await api('/api/plugins/install', { server, id: h.id, force: true });
+          }
           await loadPlugins();
           const extra = r.needs ? `。必須の依存プラグインが${r.needs}件あります。配布ページで確認してください` : '';
           return `${r.file} を ${server} に入れました。再起動で反映されます${extra}`;
