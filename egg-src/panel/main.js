@@ -816,14 +816,16 @@ async function searchPlugins(name, query) {
   const body = await (await modrinth(`https://api.modrinth.com/v2/search?${q}`)).json();
   return body.hits.map((h) => ({ id: h.project_id, title: h.title, description: h.description, slug: h.slug }));
 }
-async function installPlugin(name, id) {
+// force: 対応表に今のバージョンがなくても、そのローダー向けの最新版を入れる (動くかは試すまでわからない)
+async function installPlugin(name, id, force = false) {
   pluginDir(name);
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) throw fail('ID が不正です');
   const q = new URLSearchParams({ loaders: JSON.stringify([loaderOf(name)]) });
-  if (name !== 'velocity') q.set('game_versions', JSON.stringify([MC_VERSION]));
+  if (name !== 'velocity' && !force) q.set('game_versions', JSON.stringify([MC_VERSION]));
   const versions = await (await modrinth(`https://api.modrinth.com/v2/project/${id}/version?${q}`)).json();
   const version = versions.find((v) => v.version_type === 'release') || versions[0];
-  if (!version) throw fail(`${MC_VERSION} に対応した版がありません`);
+  if (!version && force) throw fail('このサーバー向けの版がありません');
+  if (!version) throw Object.assign(fail(`${MC_VERSION} に対応した版がありません`, 409), { code: 'unsupported' });
   const file = version.files.find((f) => f.primary) || version.files[0];
   if (new URL(file.url).origin !== 'https://cdn.modrinth.com') throw fail('想定外の配布元です', 502);
   const data = Buffer.from(await (await modrinth(file.url)).arrayBuffer());
@@ -1392,7 +1394,7 @@ async function handle(req, res) {
     case '/api/files/mkdir': fs.mkdirSync(resolveFile(name, String(body.path || '')), { recursive: true }); break;
     case '/api/servers/remove': removeServer(name); break;
     case '/api/plugins/toggle': togglePlugin(name, String(body.file || ''), Boolean(body.enabled)); break;
-    case '/api/plugins/install': return json(200, await installPlugin(name, String(body.id || '')));
+    case '/api/plugins/install': return json(200, await installPlugin(name, String(body.id || ''), body.force === true));
     default: return json(404, { error: 'ありません' });
   }
   return json(200, {});
@@ -1416,7 +1418,7 @@ if (PANEL_ON) {
       if (!e.status) console.error(e);
       if (res.headersSent || res.destroyed) return;
       res.writeHead(e.status || 500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: e.status ? e.message : '内部エラーです。コンソールを確認してください' }));
+      res.end(JSON.stringify({ error: e.status ? e.message : '内部エラーです。コンソールを確認してください', code: e.code }));
     });
   }).on('error', (e) => log(`管理画面を開けません: ${e.message}`))
     .listen(SERVER_PORT, env.PANEL_BIND || '0.0.0.0', () => log(`管理画面: ポート ${SERVER_PORT} / Minecraft(Java版): ポート ${velocityPort()}`));
