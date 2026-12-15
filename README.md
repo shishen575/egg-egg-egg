@@ -45,6 +45,7 @@ Velocity・Paper 本体と次のプラグインは、統合版や Java版の新�
 | Geyser・Floodgate | velocity | GeyserMC |
 | MCXboxBroadcast (フレンド一覧から参加) | velocity の Geyser の extensions | Modrinth |
 | ViaVersion・ViaBackwards・ViaRewind | velocity と各サーバー (入れた場所だけ) | Modrinth のリリース版 |
+| LuckPerms | velocity と各サーバー | Modrinth のリリース版 |
 
 MCXboxBroadcast が古いと、統合版で「参加しようとしているホストは古いバージョン」と出て入れません。
 
@@ -63,6 +64,15 @@ MCXboxBroadcast が古いと、統合版で「参加しようとしているホ�
 - ワールドは古いバージョンに戻せないので、上げることだけができます。上げる前に Pterodactyl のバックアップを取ってください
 - 出たばかりのバージョンは試験版 (ALPHA など) しかないことがあります。Geyser・ViaVersion・各プラグインが対応しているか先に確認してください
 - 入れていない・無効にした・削除したプラグインは更新しません。設定 (`config.yml` や Floodgate の `key.pem`) は変わりません
+
+## LuckPerms (権限管理)
+LuckPerms は velocity と全サーバー (あとから追加したサーバーも) に自動で入り、自動更新の対象にもなります。
+
+- 入れたくないサーバーでは、管理画面のプラグイン一覧で LuckPerms を「無効にする」にしてください (削除すると次の起動でまた入ります)
+- **MariaDB を有効にしていると、全サーバーで権限を共有します。** 各サーバーの LuckPerms の保存先を自動で MariaDB にし (`storage-method: mariadb`)、変更はすぐ他のサーバーにも伝わります (`messaging-service: sql`)
+- MariaDB を使わない場合は、サーバーごとに別々の権限になります
+- 今までサーバーごとに設定していた権限は、MariaDB に切り替えると引き継がれません。切り替える前に各サーバーで `/lp export 名前`、切り替えた後に `/lp import 名前` で移せます
+- 権限の設定は、コンソールで `velocity lpv ...` (velocity)、`survival lp ...` (各サーバー) のように実行します
 
 ## ロビーのポータル
 Advanced Portals がロビーに自動で入ります。ゲーム内で一度だけ作ってください。
