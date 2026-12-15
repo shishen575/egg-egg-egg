@@ -1183,7 +1183,7 @@ function applyUpdates(server) {
 
 // ---------- LuckPerms (velocity と全サーバーに入れる) ----------
 // 起動時に Modrinth の最新リリースを cache/ に置き、入っていないサーバーには起動前にコピーする。
-// 無効にした (.jar.disabled) サーバーには入れない。MariaDB が有効なら全サーバーで権限を共有する
+// 無効にした (.jar.disabled) サーバーには入れない。権限の保存先はサーバーごと (LuckPerms の既定) のまま変えない
 const LP_FILE_RE = /^luckperms.*\.jar(?:\.disabled)?$/i;
 const lpCache = (loader) => p('cache', `luckperms-${loader}.jar`);
 const lpLoader = (name) => (name === 'velocity' ? 'velocity' : 'paper');
@@ -1215,32 +1215,6 @@ function ensureLuckPerms(name) {
     fs.copyFileSync(cached, path.join(dir, lpNameOk(file) ? file : 'LuckPerms.jar'));
     log(`${name} に LuckPerms を入れました`);
   }
-  if (fs.readdirSync(dir).some((f) => /^luckperms.*\.jar$/i.test(f))) configureLuckPerms(name);
-}
-
-// MariaDB が有効なら、保存先を共通のデータベースにする (ほかの設定はそのまま)
-function configureLuckPerms(name) {
-  if (!dbEnabled()) return;
-  const file = lpConfig(name);
-  const data = { address: `127.0.0.1:${DB_PORT}`, database: DB_NAME, username: DB_NAME, password: `'${dbSecret('password')}'` };
-  if (!exists(file)) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, [
-      `server: ${name}`, 'storage-method: mariadb', 'data:',
-      ...Object.entries(data).map(([k, v]) => `  ${k}: ${v}`), 'messaging-service: sql', '',
-    ].join('\n'));
-    return;
-  }
-  let section = '';
-  const text = fs.readFileSync(file, 'utf8').split('\n').map((line) => {
-    const top = /^([A-Za-z][\w-]*):/.exec(line);
-    if (top) section = top[1];
-    if (top?.[1] === 'storage-method') return 'storage-method: mariadb';
-    if (top?.[1] === 'messaging-service') return 'messaging-service: sql';
-    const key = section === 'data' && /^(\s+)(address|database|username|password):/.exec(line);
-    return key ? `${key[1]}${key[2]}: ${data[key[2]]}` : line;
-  }).join('\n');
-  fs.writeFileSync(file, text);
 }
 
 // 管理画面の「更新」: ダウンロードしてから、該当する起動中のサーバーを再起動する (velocity は最後)
