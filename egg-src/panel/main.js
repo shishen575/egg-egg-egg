@@ -407,6 +407,7 @@ function start(name) {
     throw fail(`メモリが足りません (使用中 ${usedMemory()}MB + ${memOf(name)}MB > 上限 ${SERVER_MEMORY}MB)`);
   }
   try { applyUpdates(name); } catch (e) { log(`${name} のプラグインを更新できません: ${e.message}`); }
+  try { ensureLuckPerms(name); } catch (e) { log(`${name} に LuckPerms を入れられません: ${e.message}`); }
   if (name === 'velocity') { writeVelocityConfig(); setGeyserPort(); velocityStale = false; } else {
     setupBackend(servers.find((s) => s.name === name));
     sentAccess.delete(name);
@@ -1048,6 +1049,7 @@ const PLUGIN_UPDATES = [
   { id: 'viaversion', label: 'ViaVersion', where: 'all', match: /^viaversion.*\.jar$/i, latest: (loader) => modrinthLatest('viaversion', loader) },
   { id: 'viabackwards', label: 'ViaBackwards', where: 'all', match: /^viabackwards.*\.jar$/i, latest: (loader) => modrinthLatest('viabackwards', loader) },
   { id: 'viarewind', label: 'ViaRewind', where: 'all', match: /^viarewind.*\.jar$/i, latest: (loader) => modrinthLatest('viarewind', loader) },
+  { id: 'luckperms', label: 'LuckPerms', where: 'all', match: /^luckperms.*\.jar$/i, latest: (loader) => modrinthLatest('luckperms', loader) },
 ];
 
 // 今入っているものの一覧。外した・無効にした (.disabled) ものは対象外
@@ -1175,6 +1177,68 @@ function applyUpdates(server) {
     fs.rmSync(`${x.staged}.json`, { force: true });
   }
   fs.writeFileSync(VERSIONS_FILE, JSON.stringify(versions, null, 2));
+}
+
+// ---------- LuckPerms (velocity と全サーバーに入れる) ----------
+// 起動時に Modrinth の最新リリースを cache/ に置き、入っていないサーバーには起動前にコピーする。
+// 無効にした (.jar.disabled) サーバーには入れない。MariaDB が有効なら全サーバーで権限を共有する
+const LP_FILE_RE = /^luckperms.*\.jar(?:\.disabled)?$/i;
+const lpCache = (loader) => p('cache', `luckperms-${loader}.jar`);
+const lpLoader = (name) => (name === 'velocity' ? 'velocity' : 'paper');
+const lpConfig = (name) => p(name, 'plugins', name === 'velocity' ? 'luckperms' : 'LuckPerms', 'config.yml');
+
+async function cacheLuckPerms() {
+  for (const loader of ['paper', 'velocity']) {
+    const want = await modrinthLatest('luckperms', loader);
+    const file = lpCache(loader);
+    if (exists(file) && hashFile(file, 'sha512') === want.hash) continue;
+    const data = Buffer.from(await (await updateGet(want.url, 10 * 60000)).arrayBuffer());
+    if (crypto.createHash('sha512').update(data).digest('hex') !== want.hash) throw new Error('ハッシュが一致しません');
+    fs.mkdirSync(p('cache'), { recursive: true });
+    fs.writeFileSync(`${file}.tmp`, data);
+    fs.renameSync(`${file}.tmp`, file);
+    fs.writeFileSync(`${file}.name`, lpNameOk(want.filename) ? want.filename : `LuckPerms-${loader}.jar`);
+    log(`LuckPerms ${want.version} (${loader}) を取得しました`);
+  }
+}
+const lpNameOk = (f) => typeof f === 'string' && JAR_RE.test(f) && /^luckperms/i.test(f);
+
+function ensureLuckPerms(name) {
+  const dir = p(name, 'plugins');
+  fs.mkdirSync(dir, { recursive: true });
+  if (!fs.readdirSync(dir).some((f) => LP_FILE_RE.test(f))) {
+    const cached = lpCache(lpLoader(name));
+    if (!exists(cached)) return log(`LuckPerms をまだ取得できていないので、${name} には次の起動で入れます`);
+    const file = exists(`${cached}.name`) ? fs.readFileSync(`${cached}.name`, 'utf8').trim() : 'LuckPerms.jar';
+    fs.copyFileSync(cached, path.join(dir, lpNameOk(file) ? file : 'LuckPerms.jar'));
+    log(`${name} に LuckPerms を入れました`);
+  }
+  if (fs.readdirSync(dir).some((f) => /^luckperms.*\.jar$/i.test(f))) configureLuckPerms(name);
+}
+
+// MariaDB が有効なら、保存先を共通のデータベースにする (ほかの設定はそのまま)
+function configureLuckPerms(name) {
+  if (!dbEnabled()) return;
+  const file = lpConfig(name);
+  const data = { address: `127.0.0.1:${DB_PORT}`, database: DB_NAME, username: DB_NAME, password: `'${dbSecret('password')}'` };
+  if (!exists(file)) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, [
+      `server: ${name}`, 'storage-method: mariadb', 'data:',
+      ...Object.entries(data).map(([k, v]) => `  ${k}: ${v}`), 'messaging-service: sql', '',
+    ].join('\n'));
+    return;
+  }
+  let section = '';
+  const text = fs.readFileSync(file, 'utf8').split('\n').map((line) => {
+    const top = /^([A-Za-z][\w-]*):/.exec(line);
+    if (top) section = top[1];
+    if (top?.[1] === 'storage-method') return 'storage-method: mariadb';
+    if (top?.[1] === 'messaging-service') return 'messaging-service: sql';
+    const key = section === 'data' && /^(\s+)(address|database|username|password):/.exec(line);
+    return key ? `${key[1]}${key[2]}: ${data[key[2]]}` : line;
+  }).join('\n');
+  fs.writeFileSync(file, text);
 }
 
 // 管理画面の「更新」: ダウンロードしてから、該当する起動中のサーバーを再起動する (velocity は最後)
@@ -1340,7 +1404,7 @@ saveState();
 writeVelocityConfig();
 // データベースを使うプラグインがあるので、先に起動しておく
 // プラグインの更新確認 (MariaDB の起動と並行して進める)
-const geyserReady = tryCheckGeyser();
+const geyserReady = cacheLuckPerms().catch((e) => log(`LuckPerms を取得できません: ${e.message}`)).then(() => tryCheckGeyser());
 setInterval(() => tryCheckGeyser(), GEYSER_CHECK_MS).unref();
 (dbEnabled() ? startDb() : Promise.resolve()).then(startAll);
 startPlayit();
