@@ -28,7 +28,7 @@ const DEFAULT_VELOCITY_PORT = !PANEL_ON ? SERVER_PORT : SERVER_PORT === 25565 ? 
 const GAMEMODES = ['survival', 'creative', 'adventure'];
 const NAME_RE = /^[a-z][a-z0-9-]{0,19}$/;
 const JAR_RE = /^[A-Za-z0-9][A-Za-z0-9._+() -]{0,120}\.jar$/;
-const RESERVED = ['velocity', 'all', 'end', 'stop', 'try', 'panel', 'cache', 'node', 'trash', 'playit', 'playit-certs', 'mariadb'];
+const RESERVED = ['velocity', 'all', 'end', 'stop', 'try', 'panel', 'cache', 'node', 'trash', 'playit', 'playit-certs', 'mariadb', 'run'];
 const UA = 'mc-network-egg/1.0 (+https://github.com/shishen575/egg-egg-egg)'; // PaperMC は連絡先付きの UA が必要
 const MAX_UPLOAD = 100 * 1024 * 1024;
 
@@ -95,12 +95,12 @@ function syncPorts(changed, proxyChanged) {
   if (proxyChanged && running('velocity')) restart.push('velocity');
   const reload = !proxyChanged && changed.length > 0 && running('velocity');
   // 停止には時間がかかるので、応答を返してから裏で進める
-  (async () => {
+  job((async () => {
     for (const name of restart) {
       try { await stop(name); start(name); await settled(name); } catch (e) { log(`${name} を再起動できません: ${e.message}`); }
     }
     if (reload) send('velocity', 'velocity reload');
-  })().catch((e) => log(`ポートの反映に失敗しました: ${e.message}`));
+  })()).catch((e) => log(`ポートの反映に失敗しました: ${e.message}`));
   if (restart.length) return `保存しました。自動で再起動して反映します: ${restart.join(', ')}`;
   return reload ? '保存して velocity に反映しました' : '保存しました';
 }
@@ -375,6 +375,134 @@ function writeVelocityConfig() {
   fs.writeFileSync(file, text);
 }
 
+// ---------- 管理プログラムを入れ替えても止まらないプロセス ----------
+// Java などの入出力をパイプにすると、管理プログラムが終わったときに一緒に止まってしまう。
+// 入力は名前付きパイプ (FIFO)、出力はファイルにして、新しい管理プログラムが PID からつなぎ直せるようにする
+const RUN = p('run');
+fs.mkdirSync(RUN, { recursive: true });
+const runFile = (id, ext) => path.join(RUN, `${id}.${ext}`);
+const LOG_LIMIT = 20 * 1024 * 1024; // これを超えたら出力ファイルを空にする (最新の行は管理画面に残る)
+const REPLAY_BYTES = 2 * 1024 * 1024; // つなぎ直すときに読み返す量
+
+// /proc/<pid>/stat の起動時刻。PID の使い回しを見分けるのに使う。終了済み (ゾンビ) なら null
+function startTime(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return fields[0] === 'Z' || fields[0] === 'X' ? null : fields[19];
+  } catch { return null; }
+}
+
+// 出力ファイルを追いかけて1行ずつ渡し、終了を見張る
+function watchProcess(id, pid, child, { onLine, replay = false }) {
+  const logFile = runFile(id, 'log');
+  const info = { id, pid, exited: false, code: null, write, kill: (sig) => { try { process.kill(pid, sig); } catch {} } };
+  let exitHandlers = [];
+  info.onExit = (fn) => (info.exited ? fn(info.code) : exitHandlers.push(fn));
+  let fd = null;
+  let offset = 0;
+  let rest = '';
+  try {
+    fd = fs.openSync(logFile, 'r');
+    const size = fs.fstatSync(fd).size;
+    offset = replay ? Math.max(0, size - REPLAY_BYTES) : 0;
+  } catch {}
+  const pump = (quiet) => {
+    if (fd === null) return;
+    const size = fs.fstatSync(fd).size;
+    if (size < offset) offset = 0; // 空にされた
+    while (offset < size) {
+      const buf = Buffer.alloc(Math.min(size - offset, 1024 * 1024));
+      const n = fs.readSync(fd, buf, 0, buf.length, offset);
+      if (!n) break;
+      offset += n;
+      const parts = (rest + buf.toString('utf8', 0, n)).split('\n');
+      rest = parts.pop();
+      for (const line of parts) onLine(line.replace(/\r$/, ''), quiet);
+    }
+    if (size > LOG_LIMIT && !info.exited) { try { fs.truncateSync(logFile, 0); offset = 0; } catch {} }
+  };
+  if (replay) {
+    pump(true);
+    rest = ''; // 途中の行は捨てる
+  }
+  let input = null;
+  function write(text) {
+    if (info.exited) return;
+    try {
+      if (input === null) input = fs.openSync(runFile(id, 'in'), fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+      fs.writeSync(input, text);
+    } catch (e) {
+      if (input !== null) { try { fs.closeSync(input); } catch {} input = null; }
+      throw fail(e.code === 'EAGAIN' ? `${id} が入力を受け付けていません` : `${id} に送れません (${e.code || e.message})`);
+    }
+  }
+  const finish = (code) => {
+    if (info.exited) return;
+    try { pump(false); if (rest) onLine(rest, false); } catch {}
+    info.exited = true;
+    info.code = code ?? info.code;
+    clearInterval(timer);
+    for (const f of [fd, input]) if (f !== null) { try { fs.closeSync(f); } catch {} }
+    fs.rmSync(runFile(id, 'json'), { force: true });
+    fs.rmSync(runFile(id, 'in'), { force: true });
+    const handlers = exitHandlers;
+    exitHandlers = [];
+    for (const fn of handlers) fn(info.code);
+  };
+  const born = startTime(pid);
+  const timer = setInterval(() => {
+    try { pump(false); } catch {}
+    if (!child && startTime(pid) !== born) finish(null);
+  }, 250);
+  if (child) {
+    child.on('exit', (code, signal) => setTimeout(() => finish(signal || code), 300)); // 最後の出力を読み切ってから
+  }
+  return info;
+}
+
+// 起動する。input を true にすると write() でコマンドを送れる
+function launch(id, cmd, args, { cwd = ROOT, input = false, onLine }) {
+  const logFile = runFile(id, 'log');
+  fs.writeFileSync(logFile, '');
+  const out = fs.openSync(logFile, 'a');
+  let stdin = 'ignore';
+  if (input) {
+    const fifo = runFile(id, 'in');
+    fs.rmSync(fifo, { force: true });
+    const r = spawnSync('mkfifo', ['-m', '600', fifo]);
+    if (r.status !== 0) { fs.closeSync(out); throw new Error('入力用の FIFO を作れません'); }
+    stdin = fs.openSync(fifo, 'r+'); // 読み書き両用で開くと、誰も書いていなくても EOF にならない
+  }
+  let child;
+  try { child = spawn(cmd, args, { cwd, stdio: [stdin, out, out] }); } finally {
+    fs.closeSync(out);
+    if (typeof stdin === 'number') fs.closeSync(stdin);
+  }
+  if (!child.pid) {
+    const error = new Promise((resolve) => child.once('error', (e) => resolve(e.message)));
+    const info = { id, pid: 0, exited: false, code: null, write: () => {}, kill: () => {} };
+    let handlers = [];
+    info.onExit = (fn) => (info.exited ? fn(info.code) : handlers.push(fn));
+    error.then((msg) => { info.exited = true; info.code = msg; handlers.forEach((fn) => fn(msg)); handlers = []; });
+    return info;
+  }
+  child.on('error', () => {});
+  fs.writeFileSync(runFile(id, 'json'), JSON.stringify({ pid: child.pid, start: startTime(child.pid), cmd: path.basename(cmd) }));
+  return watchProcess(id, child.pid, child, { onLine });
+}
+
+// 前の管理プログラムが起動したものが動いていれば、つなぎ直す
+function reattach(id, { onLine }) {
+  let saved;
+  try { saved = JSON.parse(fs.readFileSync(runFile(id, 'json'), 'utf8')); } catch { return null; }
+  if (!saved.pid || !saved.start || startTime(saved.pid) !== saved.start) {
+    fs.rmSync(runFile(id, 'json'), { force: true });
+    return null;
+  }
+  return watchProcess(id, saved.pid, null, { onLine, replay: true });
+}
+
 // ---------- プロセス管理 ----------
 const procs = new Map(); // name -> { child, status, lines }
 let velocityStale = false;
@@ -386,8 +514,8 @@ const proc = (name) => {
   if (!procs.has(name)) procs.set(name, { child: null, status: 'stopped', lines: [] });
   return procs.get(name);
 };
-function record(name, line) {
-  console.log(`[${name}] ${line}`);
+function record(name, line, quiet = false) {
+  if (!quiet) console.log(`[${name}] ${line}`);
   const { lines } = proc(name);
   const join = name === 'velocity' && /Players can join at https:\/\/([A-Za-z0-9.-]+):(\d+)/.exec(line);
   if (join) bedrockJoin = { host: join[1], port: join[2] };
@@ -422,30 +550,46 @@ function start(name) {
   const [cmd, full] = bin.endsWith('.js') ? [process.execPath, [bin, ...args]] : [bin, args]; // .js はテスト用
 
   const state = proc(name);
-  const child = spawn(cmd, full, { cwd: dirOf(name), stdio: ['pipe', 'pipe', 'pipe'] });
-  state.child = child;
   state.status = 'starting';
-  child.stdin.on('error', () => {});
-  for (const stream of [child.stdout, child.stderr]) {
-    readline.createInterface({ input: stream }).on('line', (line) => {
-      record(name, line);
-      if (line.includes('Done (') && state.status === 'starting') {
-        state.status = 'running';
-        if (name === 'velocity' && !announced) { announced = true; log('READY'); }
-        if (name !== 'velocity') initWorld(name);
-      }
-    });
+  state.child = launch(name, cmd, full, { cwd: dirOf(name), input: true, onLine: (line) => onServerLine(name, line) });
+  watchServer(name, state.child);
+}
+
+function onServerLine(name, line, quiet = false) {
+  const state = proc(name);
+  record(name, line, quiet);
+  if (line.includes('Done (') && state.status === 'starting') {
+    state.status = 'running';
+    if (quiet) return; // つなぎ直したとき。初回の設定は済んでいる
+    if (name === 'velocity' && !announced) { announced = true; log('READY'); }
+    if (name !== 'velocity') initWorld(name);
   }
-  const done = (why) => {
+}
+
+function watchServer(name, child) {
+  const state = proc(name);
+  child.onExit((why) => {
     if (state.child !== child) return;
     state.child = null;
     state.status = 'stopped';
-    record(name, `--- 終了しました (${why}) ---`);
+    record(name, `--- 終了しました${why == null ? '' : ` (${typeof why === 'number' ? `code ${why}` : why})`} ---`);
     // 管理画面がないと復旧できないので、Velocity が落ちたら全体を終了する
     if (name === 'velocity' && !PANEL_ON && !shuttingDown) shutdown(1);
-  };
-  child.on('error', (e) => done(e.message));
-  child.on('close', (code) => done(`code ${code}`));
+  });
+}
+
+// 管理プログラムを入れ替えたあと、動き続けているサーバーにつなぎ直す
+function reattachServers() {
+  for (const name of ['velocity', ...servers.map((s) => s.name)]) {
+    const state = proc(name);
+    state.status = 'starting';
+    const child = reattach(name, { onLine: (line, quiet) => onServerLine(name, line, quiet) });
+    if (!child) { state.status = 'stopped'; continue; }
+    state.child = child;
+    if (name === 'velocity') announced = true;
+    watchServer(name, child);
+    log(`${name} (PID ${child.pid}) は動いたままなので、つなぎ直しました`);
+  }
 }
 
 // 起動が終わる (または失敗して終了する) まで待つ
@@ -474,7 +618,7 @@ async function startAll() {
 function send(name, command) {
   const { child } = proc(name);
   if (!child) throw fail(`${name} は起動していません`);
-  child.stdin.write(`${command.replace(/[\r\n]+/g, ' ')}\n`);
+  child.write(`${command.replace(/[\r\n]+/g, ' ')}\n`);
 }
 
 function stop(name) {
@@ -483,8 +627,8 @@ function stop(name) {
   proc(name).status = 'stopping';
   return new Promise((resolve) => {
     const timer = setTimeout(() => child.kill('SIGKILL'), 90000);
-    child.once('close', () => { clearTimeout(timer); resolve(); });
-    child.stdin.write(name === 'velocity' ? 'end\n' : 'stop\n');
+    child.onExit(() => { clearTimeout(timer); resolve(); });
+    try { child.write(name === 'velocity' ? 'end\n' : 'stop\n'); } catch { child.kill('SIGTERM'); }
   });
 }
 
@@ -492,13 +636,17 @@ let playit = null;
 function startPlayit() {
   if (!env.PLAYIT_SECRET) return log('PLAYIT_SECRET が空なので playit は起動しません');
   fs.writeFileSync(p('playit.toml'), `secret_key = ${JSON.stringify(env.PLAYIT_SECRET)}\n`, { mode: 0o600 });
-  playit = spawn(p('playit'), ['--secret-path', p('playit.toml'), '--socket-path', '/tmp/playit.sock',
-    '--cert-dir', p('playit-certs'), '--platform-docker'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  for (const stream of [playit.stdout, playit.stderr]) {
-    readline.createInterface({ input: stream }).on('line', (l) => console.log(`[playit] ${l}`));
+  const onLine = (l, quiet) => { if (!quiet) console.log(`[playit] ${l}`); };
+  playit = reattach('playit', { onLine });
+  if (playit) log(`playit (PID ${playit.pid}) は動いたままなので、つなぎ直しました`);
+  else {
+    playit = launch('playit', p('playit'), ['--secret-path', p('playit.toml'), '--socket-path', '/tmp/playit.sock',
+      '--cert-dir', p('playit-certs'), '--platform-docker'], { onLine });
   }
-  playit.on('error', (e) => log(`playit を起動できません: ${e.message}`));
-  playit.on('close', () => { if (!shuttingDown) log('playit が終了しました。外部から接続できません'); });
+  playit.onExit((why) => {
+    if (typeof why === 'string' && !playit.pid) log(`playit を起動できません: ${why}`);
+    else if (!shuttingDown) log('playit が終了しました。外部から接続できません');
+  });
 }
 
 // ---------- MariaDB (プラグイン用のデータベース) ----------
@@ -567,8 +715,35 @@ async function dbDownload() {
   fs.rmSync(tar);
 }
 
+function dbLine(line, quiet) {
+  dbNote(line);
+  if (line.includes('ready for connections') && db.status === 'starting') {
+    db.status = 'running';
+    if (!quiet) dbLog('起動しました');
+  }
+}
+
+function watchDb(child) {
+  db.child = child;
+  child.onExit((why) => {
+    if (db.child !== child) return;
+    db.child = null;
+    if (shuttingDown) { db.status = 'off'; return; }
+    db.status = 'failed';
+    db.error = `終了しました${why == null ? '' : ` (${typeof why === 'number' ? `code ${why}` : why})`}`;
+    dbLog(db.error);
+  });
+}
+
 async function startDb() {
   if (db.child || ['downloading', 'preparing', 'starting'].includes(db.status)) return;
+  db.status = 'starting';
+  const old = reattach('mariadb', { onLine: dbLine });
+  if (old) {
+    watchDb(old);
+    if (db.status === 'starting') db.status = 'running'; // ログが流れていても、動いていれば使える
+    return dbLog(`動いたままなので、つなぎ直しました (PID ${old.pid})`);
+  }
   db.error = '';
   db.status = 'preparing';
   try {
@@ -607,25 +782,8 @@ async function startDb() {
       '--thread-handling=pool-of-threads', '--thread-pool-size=2'];
     if (shuttingDown) return;
     db.status = 'starting';
-    const child = fake ? spawn(process.execPath, [fake, 'server', ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
-      : spawn(server, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    db.child = child;
-    for (const stream of [child.stdout, child.stderr]) {
-      readline.createInterface({ input: stream }).on('line', (line) => {
-        dbNote(line);
-        if (line.includes('ready for connections') && db.status === 'starting') { db.status = 'running'; dbLog('起動しました'); }
-      });
-    }
-    const done = (why) => {
-      if (db.child !== child) return;
-      db.child = null;
-      if (shuttingDown) { db.status = 'off'; return; }
-      db.status = 'failed';
-      db.error = `終了しました (${why})`;
-      dbLog(db.error);
-    };
-    child.on('error', (e) => done(e.message));
-    child.on('close', (code) => done(`code ${code}`));
+    const [cmd, full] = fake ? [process.execPath, [fake, 'server', ...args]] : [server, args];
+    watchDb(launch('mariadb', cmd, full, { onLine: dbLine }));
     const until = Date.now() + START_TIMEOUT;
     while (db.status === 'starting' && Date.now() < until && !shuttingDown) await new Promise((r) => setTimeout(r, 200));
   } catch (e) {
@@ -647,7 +805,7 @@ function stopDb() {
   if (!child) return Promise.resolve();
   return new Promise((resolve) => {
     const timer = setTimeout(() => child.kill('SIGKILL'), 60000);
-    child.once('close', () => { clearTimeout(timer); resolve(); });
+    child.onExit(() => { clearTimeout(timer); resolve(); });
     child.kill('SIGTERM');
   });
 }
@@ -659,10 +817,44 @@ async function shutdown(code = 0) {
   await Promise.all([...procs.keys()].map(stop));
   await stopDb(); // プラグインが保存し終わってから止める
   if (playit) playit.kill();
-  process.exit(code);
+  // panel.js に「わざと止めた」と伝えてから終わる (伝えないと落ちたと見なして立ち上げ直される)
+  if (process.send) process.send({ type: 'shutdown' }, () => process.exit(code));
+  else process.exit(code);
 }
 process.on('SIGTERM', () => shutdown());
 process.on('SIGINT', () => shutdown());
+
+// ---------- 管理プログラムの入れ替え ----------
+// panel.js が GitHub から新しい版を取り込むと知らせてくる。サーバーは止めずに、この管理プログラムだけ終わり、
+// panel.js が新しい main.js を立ち上げる。起動・停止・ダウンロードの途中は、終わるまで待つ
+const RELOAD_CODE = 75;
+const jobs = new Set();
+const job = (promise) => {
+  jobs.add(promise);
+  promise.catch(() => {}).finally(() => jobs.delete(promise));
+  return promise;
+};
+let reloadWanted = false;
+let panelServer = null;
+const idle = () => !shuttingDown && !jobs.size && !geyser.busy
+  && [...procs.values()].every((s) => s.status === 'running' || s.status === 'stopped')
+  && !['downloading', 'preparing', 'starting'].includes(db.status);
+function handOver() {
+  if (!reloadWanted || !idle()) return;
+  reloadWanted = false;
+  shuttingDown = true; // 終了の検知で何もしないように
+  log('管理プログラムを新しい版に入れ替えます (Minecraft のサーバーは動いたままです)');
+  saveSessions();
+  if (panelServer) { panelServer.close(); panelServer.closeAllConnections?.(); }
+  process.exit(RELOAD_CODE);
+}
+process.on('message', (m) => {
+  if (m?.type !== 'reload') return;
+  if (!reloadWanted) log('新しい版があるので、作業が落ち着いたら管理プログラムを入れ替えます');
+  reloadWanted = true;
+  handOver();
+});
+setInterval(handOver, 2000).unref();
 
 // パネルのコンソール: "survival op 名前" / "all say こんにちは" / 指定なしは Velocity
 readline.createInterface({ input: process.stdin }).on('line', (input) => {
@@ -1183,7 +1375,7 @@ function applyUpdates(server) {
 
 // ---------- LuckPerms (velocity と全サーバーに入れる) ----------
 // 起動時に Modrinth の最新リリースを cache/ に置き、入っていないサーバーには起動前にコピーする。
-// 無効にした (.jar.disabled) サーバーには入れない。MariaDB が有効なら全サーバーで権限を共有する
+// 無効にした (.jar.disabled) サーバーには入れない。権限の保存先はサーバーごと (LuckPerms の既定) のまま変えない
 const LP_FILE_RE = /^luckperms.*\.jar(?:\.disabled)?$/i;
 const lpCache = (loader) => p('cache', `luckperms-${loader}.jar`);
 const lpLoader = (name) => (name === 'velocity' ? 'velocity' : 'paper');
@@ -1215,32 +1407,6 @@ function ensureLuckPerms(name) {
     fs.copyFileSync(cached, path.join(dir, lpNameOk(file) ? file : 'LuckPerms.jar'));
     log(`${name} に LuckPerms を入れました`);
   }
-  if (fs.readdirSync(dir).some((f) => /^luckperms.*\.jar$/i.test(f))) configureLuckPerms(name);
-}
-
-// MariaDB が有効なら、保存先を共通のデータベースにする (ほかの設定はそのまま)
-function configureLuckPerms(name) {
-  if (!dbEnabled()) return;
-  const file = lpConfig(name);
-  const data = { address: `127.0.0.1:${DB_PORT}`, database: DB_NAME, username: DB_NAME, password: `'${dbSecret('password')}'` };
-  if (!exists(file)) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, [
-      `server: ${name}`, 'storage-method: mariadb', 'data:',
-      ...Object.entries(data).map(([k, v]) => `  ${k}: ${v}`), 'messaging-service: sql', '',
-    ].join('\n'));
-    return;
-  }
-  let section = '';
-  const text = fs.readFileSync(file, 'utf8').split('\n').map((line) => {
-    const top = /^([A-Za-z][\w-]*):/.exec(line);
-    if (top) section = top[1];
-    if (top?.[1] === 'storage-method') return 'storage-method: mariadb';
-    if (top?.[1] === 'messaging-service') return 'messaging-service: sql';
-    const key = section === 'data' && /^(\s+)(address|database|username|password):/.exec(line);
-    return key ? `${key[1]}${key[2]}: ${data[key[2]]}` : line;
-  }).join('\n');
-  fs.writeFileSync(file, text);
 }
 
 // 管理画面の「更新」: ダウンロードしてから、該当する起動中のサーバーを再起動する (velocity は最後)
@@ -1252,16 +1418,26 @@ async function updateGeyser() {
   const restart = [...new Set(ready.map((i) => i.server))].filter(running)
     .sort((a, b) => (a === 'velocity') - (b === 'velocity'));
   if (!restart.length) return { note: `ダウンロードしました。次の起動で入れ替えます: ${names}` };
-  (async () => {
+  job((async () => {
     for (const name of restart) {
       try { await stop(name); start(name); await settled(name); } catch (e) { log(`${name} を再起動できません: ${e.message}`); }
     }
-  })();
+  })());
   return { note: `${restart.join(', ')} を再起動して更新します: ${names}` };
 }
 
 // ---------- Web ----------
-const sessions = new Map(); // token -> 期限
+// 管理プログラムを入れ替えてもログインが切れないよう、ファイルにも残す
+const SESSIONS_FILE = p('run', 'sessions.json');
+const sessions = new Map((() => {
+  try { return Object.entries(JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'))).filter(([, until]) => until > Date.now()); } catch { return []; }
+})()); // token -> 期限
+function saveSessions() {
+  try {
+    for (const [k, until] of sessions) if (until <= Date.now()) sessions.delete(k);
+    fs.writeFileSync(SESSIONS_FILE, JSON.stringify(Object.fromEntries(sessions)), { mode: 0o600 });
+  } catch (e) { log(`ログイン情報を保存できません: ${e.message}`); }
+}
 const attempts = new Map(); // IP -> { count, until }
 const SESSION_MS = 12 * 3600 * 1000;
 const salt = crypto.randomBytes(16);
@@ -1323,13 +1499,14 @@ async function handle(req, res) {
     attempts.delete(ip);
     const token = crypto.randomBytes(32).toString('hex');
     sessions.set(token, Date.now() + SESSION_MS);
+    saveSessions();
     return json(200, {}, { 'Set-Cookie': `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}` });
   }
   if (!authed(req)) return json(401, { error: 'ログインしてください' });
 
   const route = `${req.method} ${url.pathname}`;
   const q = (k) => url.searchParams.get(k) || '';
-  if (route === 'POST /api/logout') { sessions.delete(cookie(req)); return json(200, {}); }
+  if (route === 'POST /api/logout') { sessions.delete(cookie(req)); saveSessions(); return json(200, {}); }
   if (route === 'GET /api/status') {
     return json(200, {
       memory: { used: usedMemory(), limit: SERVER_MEMORY }, velocityStale, version: MC_VERSION,
@@ -1406,15 +1583,16 @@ saveState();
 writeVelocityConfig();
 // データベースを使うプラグインがあるので、先に起動しておく
 // プラグインの更新確認 (MariaDB の起動と並行して進める)
+reattachServers();
 const geyserReady = cacheLuckPerms().catch((e) => log(`LuckPerms を取得できません: ${e.message}`)).then(() => tryCheckGeyser());
 setInterval(() => tryCheckGeyser(), GEYSER_CHECK_MS).unref();
-(dbEnabled() ? startDb() : Promise.resolve()).then(startAll);
+job((dbEnabled() ? startDb() : Promise.resolve()).then(startAll));
 startPlayit();
 setInterval(() => { trySyncAccess(); trySyncMaps(); }, Number(env.ACCESS_SYNC_MS) || 5000).unref();
 
 if (PANEL_ON) {
-  http.createServer((req, res) => {
-    handle(req, res).catch((e) => {
+  panelServer = http.createServer((req, res) => {
+    job(handle(req, res)).catch((e) => {
       if (!e.status) console.error(e);
       if (res.headersSent || res.destroyed) return;
       res.writeHead(e.status || 500, { 'Content-Type': 'application/json; charset=utf-8' });

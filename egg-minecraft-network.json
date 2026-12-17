@@ -60,7 +60,7 @@
         },
         {
             "name": "GitHubから自動更新",
-            "description": "起動のたびに管理プログラムを最新版にする",
+            "description": "起動時と、動いている間も10分ごとに、管理プログラムを最新版にする (サーバーは止めずに入れ替える)",
             "env_variable": "AUTO_UPDATE",
             "default_value": "true",
             "user_viewable": true,
